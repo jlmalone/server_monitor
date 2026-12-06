@@ -4,6 +4,17 @@ import SwiftUI
 
 @main
 @MainActor
+enum ServerMonitorEntryPoint {
+    static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == "search-offline" {
+            exit(OfflineCatalogCLI.run(Array(arguments.dropFirst())))
+        }
+        ServerMonitorApp.main()
+    }
+}
+
+@MainActor
 struct ServerMonitorApp: App {
     @StateObject private var monitor: ServiceMonitor
     @StateObject private var darkmesh: DarkmeshStatusMonitor

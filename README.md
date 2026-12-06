@@ -169,6 +169,19 @@ Services are defined in `services.json` (auto-generated on first run):
 
 ## 📋 CLI Commands
 
+Use the installed app executable to search the offline Sietch catalog from a
+terminal or SSH session:
+
+```sh
+/Applications/ServerMonitor.app/Contents/MacOS/ServerMonitor search-offline "filename"
+```
+
+The command uses the single `offlineCatalog` source in
+`~/.config/server-monitor/storage.json`. It returns a JSON page with known
+locations and their observation, byte-verification, and exchange timestamps.
+When `more` is true, pass the returned `cursor` after the query to get the
+next page.
+
 | Command | Description |
 |---------|-------------|
 | `sm list` | List all services with status |

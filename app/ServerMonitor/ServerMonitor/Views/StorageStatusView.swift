@@ -132,7 +132,7 @@ final class StorageMonitor: ObservableObject {
     }
 }
 
-struct CatalogHit: Decodable, Identifiable {
+struct CatalogHit: Codable, Identifiable {
     let id: Int64
     let path: String
     let machine: String
@@ -144,11 +144,46 @@ struct CatalogHit: Decodable, Identifiable {
     var exchangedAt: String? = nil
 }
 
-struct CatalogPage {
+struct CatalogPage: Encodable {
     var hits: [CatalogHit]
     var cursor: Int64
     var more: Bool
     var note: String
+}
+
+enum OfflineCatalogCLI {
+    static func run(_ arguments: [String]) -> Int32 {
+        let usage = "Usage: ServerMonitor search-offline <name-or-path> [cursor]"
+        if arguments == ["--help"] {
+            print(usage)
+            return 0
+        }
+        guard (1...2).contains(arguments.count),
+              let query = arguments.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !query.isEmpty, query.utf8.count <= 512, !query.contains("\0"),
+              let cursor = arguments.count == 2 ? Int64(arguments[1]) : 0,
+              cursor >= 0 else {
+            return failure(usage, code: 2)
+        }
+        let sources = StorageConfiguration.load().catalogs?.filter { $0.kind == "offlineCatalog" } ?? []
+        guard sources.count == 1, let source = sources.first else {
+            return failure("Configure one offline catalog in storage.json.", code: 1)
+        }
+        do {
+            let page = try CatalogReader.read(source, query: query, mode: "Name / path", cursor: cursor)
+            let data = try JSONEncoder().encode(page)
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([10]))
+            return 0
+        } catch {
+            return failure(error.localizedDescription, code: 1)
+        }
+    }
+
+    private static func failure(_ message: String, code: Int32) -> Int32 {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+        return code
+    }
 }
 
 /// Read-only adapters: existing FTS index, Sietch location registry, or streamed local TSV.

@@ -88,10 +88,11 @@ AGENT_PLIST="$APP/Contents/Library/LaunchAgents/vision.salient.InfrastructureAge
 plutil -lint "$APP/Contents/Info.plist" "$AGENT_PLIST"
 
 for executable in "$APP/Contents/MacOS/ServerMonitor" "$AGENT"; do
-  lipo "$executable" -verify_arch arm64 x86_64 >/dev/null || {
-    echo "ERROR: release executable is not universal: $executable" >&2
+  architectures=" $(lipo -archs "$executable") "
+  if [[ "$architectures" != *" arm64 "* || "$architectures" != *" x86_64 "* ]]; then
+    echo "ERROR: release executable is missing a required architecture: $executable" >&2
     exit 1
-  }
+  fi
 done
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"

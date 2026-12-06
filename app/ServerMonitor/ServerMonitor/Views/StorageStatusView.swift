@@ -6,12 +6,14 @@ import SwiftUI
 struct StorageConfiguration: Decodable {
     struct Host: Decodable { let address: String; let ssh: String }
     struct Catalog: Decodable, Identifiable {
+        struct RootLabel: Decodable { let machine: String; let drive: String }
         var id: String { name }
         let name: String
         let kind: String
         let path: String
         let ssh: String?
         let sqlite: String?
+        var roots: [String: RootLabel]? = nil
     }
     let hosts: [Host]?
     let catalogs: [Catalog]?
@@ -138,6 +140,8 @@ struct CatalogHit: Decodable, Identifiable {
     let size: Int64
     let cid: String
     let date: String
+    var verifiedAt: String? = nil
+    var exchangedAt: String? = nil
 }
 
 struct CatalogPage {
@@ -156,7 +160,26 @@ enum CatalogReader {
         if source.kind == "flatFile" { return try flat(source, query: query, cursor: cursor) }
         func sql(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "''") + "'" }
         let statement: String
-        if source.kind == "sqliteCatalog" {
+        if source.kind == "offlineCatalog" {
+            guard source.ssh == nil else { throw failure("Offline catalogs must be local") }
+            let predicate = mode == "Hash"
+                ? "l.sha256 = \(sql(query.lowercased()))"
+                : "EXISTS (SELECT 1 FROM offline_locations m WHERE m.sha256=l.sha256 AND instr(lower(m.path),lower(\(sql(query)))) > 0)"
+            let labels = source.roots ?? [:]
+            func label(_ property: (StorageConfiguration.Catalog.RootLabel) -> String, fallback: String) -> String {
+                guard !labels.isEmpty else { return fallback }
+                let clauses = labels.sorted { $0.key < $1.key }.map { "WHEN \(sql($0.key)) THEN \(sql(property($0.value)))" }
+                return "CASE l.root " + clauses.joined(separator: " ") + " ELSE " + fallback + " END"
+            }
+            let machine = label({ $0.machine }, fallback: "l.origin")
+            let drive = label({ $0.drive }, fallback: "l.root")
+            statement = """
+                SELECT l.rowid AS id, substr(l.path,1,4096) AS path, \(machine) AS machine, \(drive) AS drive,
+                       l.size, l.sha256 AS cid, r.observed_at AS date, l.verified_at AS verifiedAt, r.exchanged_at AS exchangedAt
+                FROM offline_locations l JOIN offline_roots r ON r.origin=l.origin AND r.root=l.root
+                WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(predicate) ORDER BY l.rowid LIMIT 51;
+                """
+        } else if source.kind == "sqliteCatalog" {
             let term = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
             let predicate: String
             switch mode {
@@ -175,7 +198,10 @@ enum CatalogReader {
         guard run.succeeded else { throw failure(run.failureSummary() ?? "Query failed") }
         let hits = run.data.isEmpty || run.output.isEmpty ? [] : try JSONDecoder().decode([CatalogHit].self, from: run.data)
         let page = Array(hits.prefix(50))
-        return CatalogPage(hits: page, cursor: page.last?.id ?? cursor, more: hits.count > 50, note: "Catalog observations, not proof that files are currently present. Scan dates appear on each result.")
+        let note = source.kind == "offlineCatalog"
+            ? "Local observations. Copy availability is unknown until checked."
+            : "Catalog observations, not proof that files are currently present. Scan dates appear on each result."
+        return CatalogPage(hits: page, cursor: page.last?.id ?? cursor, more: hits.count > 50, note: note)
     }
     static func failure(_ message: String) -> NSError { NSError(domain: "Storage", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     static func flat(_ source: StorageConfiguration.Catalog, query: String, cursor: Int64) throws -> CatalogPage {
@@ -316,11 +342,11 @@ struct StorageStatusWindow: View {
             } else {
                 HStack {
                     Picker("Catalog", selection: $search.selected) { ForEach(search.sources) { Text($0.name).tag($0.id) } }
-                    if search.sources.first(where: { $0.id == search.selected })?.kind != "flatFile" {
+                    if selectedKind != "flatFile" {
                         Picker("Match", selection: $search.mode) {
                             Text("Name / path").tag("Name / path")
-                            Text("CID").tag("CID")
-                            if search.sources.first(where: { $0.id == search.selected })?.kind == "sqliteCatalog" { Text("Hash").tag("Hash") }
+                            if selectedKind != "offlineCatalog" { Text("CID").tag("CID") }
+                            if selectedKind == "sqliteCatalog" || selectedKind == "offlineCatalog" { Text("Hash").tag("Hash") }
                         }.frame(width: 180)
                     }
                 }.disabled(search.busy)
@@ -331,18 +357,45 @@ struct StorageStatusWindow: View {
                     Button("Next 50") { search.search(next: true) }.disabled(search.busy || !search.more)
                 }
                 Text(search.note).font(.caption).foregroundStyle(.secondary)
-                List(search.hits) { hit in
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(hit.path).textSelection(.enabled).lineLimit(3)
-                        Text("\(hit.machine)  ·  \(hit.drive)  ·  \(StorageDrive.bytes(hit.size))  ·  \(hit.date)")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if !hit.cid.isEmpty { Text(hit.cid).font(.caption2).textSelection(.enabled) }
-                    }.padding(.vertical, 4)
+                List {
+                    if selectedKind == "offlineCatalog" {
+                        let groups = Dictionary(grouping: search.hits, by: \.cid)
+                        ForEach(groups.keys.sorted(), id: \.self) { hash in
+                            if let copies = groups[hash], let first = copies.first {
+                                Section {
+                                    ForEach(copies) { hit in catalogRow(hit, showIdentity: false) }
+                                } header: {
+                                    VStack(alignment: .leading) {
+                                        Text((first.path as NSString).lastPathComponent)
+                                        Text(hash).font(.caption2).textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ForEach(search.hits) { hit in catalogRow(hit, showIdentity: true) }
+                    }
                 }
             }
         }
         .onChange(of: search.selected) { _ in search.mode = "Name / path"; search.invalidate() }
         .onChange(of: search.mode) { _ in search.invalidate() }
         .onChange(of: search.query) { _ in search.invalidate() }
+    }
+
+    private var selectedKind: String? { search.sources.first(where: { $0.id == search.selected })?.kind }
+
+    private func catalogRow(_ hit: CatalogHit, showIdentity: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(hit.path).textSelection(.enabled).lineLimit(3)
+            Text("\(hit.machine)  ·  \(hit.drive)  ·  \(StorageDrive.bytes(hit.size))").font(.caption)
+            if let verifiedAt = hit.verifiedAt, let exchangedAt = hit.exchangedAt {
+                Text("Last observed \(hit.date)  ·  Bytes verified \(verifiedAt)").font(.caption2)
+                Text("Catalog received \(exchangedAt)  ·  Availability unknown").font(.caption2)
+            } else {
+                Text("Historical catalog date \(hit.date)").font(.caption2)
+            }
+            if showIdentity && !hit.cid.isEmpty { Text(hit.cid).font(.caption2).textSelection(.enabled) }
+        }.padding(.vertical, 4)
     }
 }

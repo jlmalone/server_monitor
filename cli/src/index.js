@@ -14,6 +14,7 @@ import { statusCommand } from './commands/status.js';
 import { logsCommand } from './commands/logs.js';
 import { secretsSyncCommand } from './commands/secrets-sync.js';
 import { cursorPreflightCommand } from './commands/cursor-preflight.js';
+import { networkStatusCommand } from './commands/network-status.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf-8'));
@@ -106,4 +107,9 @@ program
   .option('-j, --json', 'JSON result without credential values')
   .action(cursorPreflightCommand);
 
-program.parse();
+program
+  .command('network-status')
+  .description('Report macOS metering and Low Data Mode as JSON without network traffic')
+  .action(networkStatusCommand);
+
+await program.parseAsync();

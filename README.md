@@ -192,6 +192,14 @@ next page.
 | `sm logs <name>` | Tail service stdout logs |
 | `sm logs <name> --error` | Tail service stderr logs |
 | `sm cursor-preflight --repair` | Check local login structure, repair permissions, and install the file-store launcher |
+| `sm network-status` | Read macOS network metering and Low Data Mode as JSON |
+
+Run `sm network-status` before an operation that might download dependencies or transfer large
+artifacts. The command uses the local macOS Network framework and requires an installed Swift
+toolchain. It sends no network probes. `lowData` is true when macOS flags the path as expensive
+or constrained. A false result means neither flag is set. Some hotspots can appear as ordinary
+Wi-Fi, so an explicit hotspot instruction still applies. `available` describes the local network
+path. `offline` and `unknown` return null flags, and `unknown` exits with status 1.
 | `sm add [options]` | Add new service |
 | `sm remove <name>` | Remove a service |
 

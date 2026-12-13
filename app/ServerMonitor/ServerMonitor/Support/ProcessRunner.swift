@@ -90,7 +90,8 @@ enum ProcessRunner {
         currentDirectory: URL? = nil,
         processStarted: ((Process) -> Void)? = nil,
         shouldCancel: (() -> Bool)? = nil,
-        ownsProcessGroup: Bool = false
+        ownsProcessGroup: Bool = false,
+        environmentOverrides: [String: String] = [:]
     ) -> ProcessRunResult {
         guard let command = argv.first, !command.isEmpty else {
             return failure("empty command")
@@ -118,7 +119,7 @@ enum ProcessRunner {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = Array(argv.dropFirst())
-        process.environment = environment
+        process.environment = environment.merging(environmentOverrides) { _, override in override }
         process.currentDirectoryURL = currentDirectory
         process.standardOutput = outputHandle
         process.standardError = includeStandardError ? outputHandle : FileHandle.nullDevice

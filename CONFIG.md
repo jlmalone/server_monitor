@@ -312,6 +312,17 @@ After verifying the previous work and its descendants have stopped, set
 `acknowledgeUncertainRun` on the same job to the exact run ID shown in status.
 That acknowledgment permits a new run with its own ID.
 
+For a scheduled job that hands off work to another machine or process, set
+`requiresCompletionReceipt` to `true`. The command inherits
+`SERVER_MONITOR_JOB_RUN_ID`. After it has confirmed completion of all work
+for that run, it prints one JSON object on stdout with `schema: 1`,
+`runID` equal to the inherited UUID, and `workFinished: true`. The supervisor
+checks at most 8 KiB of stdout. A missing, malformed or different-run receipt
+holds admission even if the command exits normally. Timeout, supervisor
+interruption and an unresolved local process group still hold admission.
+The configured command is responsible for establishing completion of the
+work it handed off before issuing its receipt.
+
 Set `maxScheduledJobsInFlight` at the top level to bound scheduled job
 admission on this supervisor. The default is 4 and the accepted range is
 1–32. Active and unresolved runs retain their slots. Jobs without a slot

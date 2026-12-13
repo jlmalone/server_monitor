@@ -19,6 +19,19 @@ private struct ScheduledJobConfig: Decodable, Equatable {
     let acknowledgeUncertainRun: UUID?
     let cpuLimitSeconds: UInt64?
     let openFileLimit: UInt64?
+    let requiresCompletionReceipt: Bool?
+}
+
+private struct ScheduledJobCompletion: Decodable {
+    let schema: Int
+    let runID: UUID
+    let workFinished: Bool
+
+    static func confirms(_ data: Data, runID: UUID) -> Bool {
+        guard data.count <= 8192,
+              let receipt = try? JSONDecoder().decode(Self.self, from: data) else { return false }
+        return receipt.schema == 1 && receipt.runID == runID && receipt.workFinished
+    }
 }
 
 private struct AgentConfig: Decodable {
@@ -499,9 +512,12 @@ private final class InfrastructureSupervisor {
                 agent, "--run-owned-job",
                 String(job.cpuLimitSeconds ?? 0), String(job.openFileLimit ?? 0)
             ] + command
+            let requiresReceipt = job.requiresCompletionReceipt == true
             let result = ProcessRunner.run(
                 launch,
                 timeout: job.timeoutSeconds ?? 300,
+                includeStandardError: !requiresReceipt,
+                maxOutputBytes: requiresReceipt ? 8193 : 1_048_576,
                 processStarted: { process in
                     self.stateQueue.sync {
                         if self.shuttingDown {
@@ -511,8 +527,10 @@ private final class InfrastructureSupervisor {
                         }
                     }
                 },
-                ownsProcessGroup: true
+                ownsProcessGroup: true,
+                environmentOverrides: ["SERVER_MONITOR_JOB_RUN_ID": run.runID.uuidString]
             )
+            let completionConfirmed = !requiresReceipt || ScheduledJobCompletion.confirms(result.data, runID: run.runID)
             self.stateQueue.async {
                 self.activeJobIDs.remove(job.id)
                 self.activeJobConfigs.removeValue(forKey: job.id)
@@ -529,6 +547,8 @@ private final class InfrastructureSupervisor {
                         updated[job.id]?.terminationReason = "Job leader exited after receiving a signal"
                     } else if self.shuttingDown || result.status < 0 {
                         updated[job.id]?.terminationReason = "Supervisor did not establish normal job completion"
+                    } else if !completionConfirmed {
+                        updated[job.id]?.terminationReason = "Job did not return completion evidence for this run"
                     } else {
                         updated.removeValue(forKey: job.id)
                     }

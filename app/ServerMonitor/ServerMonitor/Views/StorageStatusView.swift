@@ -427,23 +427,32 @@ final class StorageMonitor: ObservableObject {
             SELECT origin, root, revision, observed_at AS observedAt, exchanged_at AS exchangedAt, withdrawn
             FROM offline_roots ORDER BY origin, root LIMIT 33;
             """
-            let withFreshness = """
-            SELECT r.origin, r.root, r.revision, r.observed_at AS observedAt, r.exchanged_at AS exchangedAt, r.withdrawn,
-                   f.validated_at_ms AS lastScanMillis
+            let localJoin = """
             FROM offline_roots AS r LEFT JOIN offline_local_scan_freshness AS f
               ON f.origin=r.origin AND f.root=r.root AND f.revision=r.revision AND f.recorded_at=r.observed_at
              AND r.withdrawn=0
-            ORDER BY r.origin, r.root LIMIT 33;
             """
+            let fields = "r.origin, r.root, r.revision, r.observed_at AS observedAt, r.exchanged_at AS exchangedAt, r.withdrawn"
+            let limits = "ORDER BY r.origin, r.root LIMIT 33;"
+            let withPeerFreshness = """
+            SELECT \(fields), MAX(COALESCE(f.validated_at_ms, 0), COALESCE(p.validated_at_ms, 0)) AS lastScanMillis
+            \(localJoin)
+            LEFT JOIN offline_peer_scan_freshness AS p
+              ON p.origin=r.origin AND p.root=r.root AND p.revision=r.revision AND p.recorded_at=r.observed_at
+             AND r.withdrawn=0
+            \(limits)
+            """
+            let withLocalFreshness = "SELECT \(fields), f.validated_at_ms AS lastScanMillis \(localJoin) \(limits)"
             let readDeadline = ProcessInfo.processInfo.systemUptime + min(2, remaining)
             let command = [source.sqlite ?? "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 500", source.path]
-            let first = ProcessRunner.run(command + [withFreshness], timeout: min(2, remaining),
-                                          maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
-            let remainingAfterRead = readDeadline - ProcessInfo.processInfo.systemUptime
-            let result = !first.succeeded && remainingAfterRead > 0.1 && !Task.isCancelled
-                ? ProcessRunner.run(command + [query], timeout: remainingAfterRead,
-                                    maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
-                : first
+            var result = ProcessRunner.run(command + [withPeerFreshness], timeout: min(2, remaining),
+                                           maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
+            for fallback in [withLocalFreshness, query] {
+                let remainingAfterRead = readDeadline - ProcessInfo.processInfo.systemUptime
+                guard !result.succeeded, remainingAfterRead > 0.1, !Task.isCancelled else { break }
+                result = ProcessRunner.run(command + [fallback], timeout: remainingAfterRead,
+                                           maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
+            }
             let roots = result.data.isEmpty ? [] : try? JSONDecoder().decode([CatalogRootObservation].self, from: result.data)
             guard result.succeeded, result.outputComplete, let roots, roots.count <= 33,
                   roots.allSatisfy({ $0.revision > 0 && (0...1).contains($0.withdrawn) }),

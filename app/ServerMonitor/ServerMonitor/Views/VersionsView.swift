@@ -24,7 +24,7 @@ struct VersionsView: View {
                         }
                         ForEach(monitor.rollbackArchiveChecks) { check in
                             row("\(check.id) previous \(check.version)", check.result.rawValue,
-                                failed: check.result == .differs)
+                                failed: check.result == .differs || check.result == .sizeDiffers)
                         }
                         if !monitor.rollbackArchiveChecks.isEmpty {
                             Text("Archive checks cover the recorded digest. Rollback compatibility is unverified.")

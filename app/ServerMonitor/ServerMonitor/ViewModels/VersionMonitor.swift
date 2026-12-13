@@ -94,6 +94,7 @@ struct RollbackArchiveCheck: Identifiable {
         case unknown = "Archive could not be verified"
         case matches = "Archive digest matches"
         case differs = "Archive digest differs"
+        case sizeDiffers = "Archive size differs"
     }
 
     let id: String
@@ -107,7 +108,11 @@ struct RollbackArchiveCheck: Identifiable {
         if let path {
             if let observed = digest(path, deadline: deadline) {
                 let sizeMatches = pin.artifactBytes.map { $0 == observed.bytes } ?? true
-                result = sizeMatches && observed.sha256 == pin.artifactSha256 ? .matches : .differs
+                if !sizeMatches {
+                    result = .sizeDiffers
+                } else {
+                    result = observed.sha256 == pin.artifactSha256 ? .matches : .differs
+                }
             } else {
                 result = .unknown
             }

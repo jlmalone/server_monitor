@@ -378,6 +378,9 @@ On Versions refresh, configured rollback archives are read locally and compared
 with the manifest's previous-package digest. The check accepts regular files
 up to 512 MiB and shares a ten-second reading budget. A digest match establishes
 archive identity only.
+When the manifest provides the archive byte count, it must match as well.
+The panel also compares the previous Darkmesh package's declared schema to
+this app's decoder when the manifest identifies that package.
 
 Structured probes emit one JSON object with schema `1`, a `version`, and
 optional `sourceCommit` and `artifactSha256` values. Supply only independently

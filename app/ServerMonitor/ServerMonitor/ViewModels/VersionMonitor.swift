@@ -57,6 +57,14 @@ private struct PackagedVersions: Decodable {
     struct PreviousPackage: Decodable {
         let version: String
         let artifactSha256: String
+        let artifactBytes: Int64?
+        let statusSchemasPublished: [Int]?
+
+        var isValid: Bool {
+            !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                artifactSha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil &&
+                (artifactBytes.map { $0 > 0 } ?? true)
+        }
     }
 
     let schema: Int
@@ -97,14 +105,19 @@ struct RollbackArchiveCheck: Identifiable {
     ) -> Self {
         let result: Result
         if let path {
-            result = digest(path, deadline: deadline).map { $0 == pin.artifactSha256 ? .matches : .differs } ?? .unknown
+            if let observed = digest(path, deadline: deadline) {
+                let sizeMatches = pin.artifactBytes.map { $0 == observed.bytes } ?? true
+                result = sizeMatches && observed.sha256 == pin.artifactSha256 ? .matches : .differs
+            } else {
+                result = .unknown
+            }
         } else {
             result = .unconfigured
         }
         return Self(id: component, version: pin.version, result: result)
     }
 
-    private static func digest(_ path: String, deadline: TimeInterval) -> String? {
+    private static func digest(_ path: String, deadline: TimeInterval) -> (bytes: Int64, sha256: String)? {
         guard (path as NSString).isAbsolutePath, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
@@ -126,7 +139,8 @@ struct RollbackArchiveCheck: Identifiable {
                           final.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
                           final.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec,
                           ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                    return hash.finalize().map { String(format: "%02x", $0) }.joined()
+                    let sha256 = hash.finalize().map { String(format: "%02x", $0) }.joined()
+                    return (Int64(bytes), sha256)
                 }
                 bytes += chunk.count
                 guard bytes <= limit else { return nil }
@@ -271,7 +285,7 @@ final class VersionMonitor: ObservableObject {
                 ? runningReleases["darkmesh"] : nil
             let consumer = comps.filter { $0.manifestComponent == "server-monitor" }.count == 1
                 ? runningReleases["server-monitor"] : nil
-            let checks = manifest == nil ? [] : [
+            var checks = manifest == nil ? [] : [
                 StatusSchemaCheck("Packaged pair", published: packagedPublisher, accepted: packagedConsumer),
                 StatusSchemaCheck("Packaged Darkmesh → this app", published: packagedPublisher,
                                   accepted: DarkmeshStatusMonitor.acceptedSchemas),
@@ -281,22 +295,28 @@ final class VersionMonitor: ObservableObject {
                                   published: publisher?.statusSchemasPublished,
                                   accepted: packagedConsumer),
             ]
+            if let previous = manifest?.components["darkmesh"]?.previousPackage, previous.isValid {
+                checks.append(StatusSchemaCheck(
+                    "Previous Darkmesh \(previous.version) → this app",
+                    published: previous.statusSchemasPublished, accepted: DarkmeshStatusMonitor.acceptedSchemas
+                ))
+            }
             let final = out
             let archiveDeadline = ProcessInfo.processInfo.systemUptime + 10
             let archiveChecks: [RollbackArchiveCheck] = (manifest?.components ?? [:])
                 .sorted { $0.key < $1.key }.compactMap { key, component in
-                    guard let pin = component.previousPackage, !pin.version.isEmpty,
-                          pin.artifactSha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                    guard let pin = component.previousPackage, pin.isValid else {
                         return nil
                     }
                     return RollbackArchiveCheck.inspect(
                         key, pin: pin, path: cfg.rollbackArchives?[key], deadline: archiveDeadline
                     )
                 }
+            let finalChecks = checks
             await MainActor.run { [weak self] in
                 self?.components = final
                 self?.packagedAppVersion = manifest?.components["server-monitor"]?.version
-                self?.statusSchemaChecks = checks
+                self?.statusSchemaChecks = finalChecks
                 self?.rollbackArchiveChecks = archiveChecks
                 self?.releaseManifestUnavailable = cfg.releaseManifestPath != nil && manifest == nil
                 self?.loading = false

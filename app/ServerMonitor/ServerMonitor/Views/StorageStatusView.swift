@@ -36,16 +36,28 @@ struct StorageConfiguration: Decodable {
 }
 
 private struct CatalogMaintenanceReport: Decodable {
+    struct Issue {
+        let title: String
+        let detail: String
+        let reportedAt: Date
+        var runID: UUID? = nil
+    }
+
     struct Job: Decodable {
         let id: String
         let lastRunAt: String?
         let lastExitStatus: Int32?
+        let running: Bool?
+        let runID: UUID?
+        let terminationUncertain: Bool?
+        let terminationReason: String?
     }
 
     let schema: Int
+    let timestamp: String?
     let scheduledJobs: [Job]
 
-    static func permissionFailure(for source: StorageConfiguration.Catalog) -> Date? {
+    static func issue(for source: StorageConfiguration.Catalog) -> Issue? {
         guard source.kind == "offlineCatalog", let jobID = source.maintenanceJobID else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let statusURL: URL
@@ -61,10 +73,22 @@ private struct CatalogMaintenanceReport: Decodable {
         let limit = 128 * 1024
         guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
               let report = try? JSONDecoder().decode(Self.self, from: data), report.schema == 2,
-              let job = report.scheduledJobs.first(where: { $0.id == jobID }), job.lastExitStatus == 77,
-              let timestamp = job.lastRunAt, let date = ISO8601DateFormatter().date(from: timestamp),
-              date <= Date() else { return nil }
-        return date
+              let job = report.scheduledJobs.first(where: { $0.id == jobID }) else { return nil }
+        let parser = ISO8601DateFormatter()
+        let now = Date()
+        if job.terminationUncertain == true {
+            guard let timestamp = report.timestamp, let date = parser.date(from: timestamp),
+                  date <= now else { return nil }
+            return Issue(title: "Catalog maintenance reported an unresolved run",
+                         detail: job.terminationReason ?? "The supervisor has no recorded completion for this run.",
+                         reportedAt: date, runID: job.runID)
+        }
+        guard job.running != true, job.lastExitStatus == 77,
+              let timestamp = job.lastRunAt, let date = parser.date(from: timestamp),
+              date <= now else { return nil }
+        return Issue(title: "Catalog maintenance reported a permission failure",
+                     detail: "Restore the scheduled scanner’s access to its volume and state directory.",
+                     reportedAt: date)
     }
 }
 
@@ -502,7 +526,7 @@ struct StorageStatusWindow: View {
     @ObservedObject var monitor: StorageMonitor
     @StateObject private var search = CatalogSearchModel()
     @State private var showSearch = false
-    @State private var maintenancePermissionFailure: Date?
+    @State private var maintenanceIssue: CatalogMaintenanceReport.Issue?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -524,8 +548,8 @@ struct StorageStatusWindow: View {
     }
 
     private func refreshMaintenanceStatus() {
-        maintenancePermissionFailure = search.sources.first(where: { $0.id == search.selected })
-            .flatMap { CatalogMaintenanceReport.permissionFailure(for: $0) }
+        maintenanceIssue = search.sources.first(where: { $0.id == search.selected })
+            .flatMap { CatalogMaintenanceReport.issue(for: $0) }
     }
     private var drives: some View {
         VStack(alignment: .leading) {
@@ -578,17 +602,20 @@ struct StorageStatusWindow: View {
                         }.frame(width: 180)
                     }
                 }.disabled(search.busy)
-                if let failure = maintenancePermissionFailure {
+                if let issue = maintenanceIssue {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Catalog maintenance reported a permission failure")
+                        Text(issue.title)
                             .font(.callout.weight(.semibold))
                         HStack(spacing: 4) {
                             Text("Last reported")
-                            Text(failure, style: .relative)
+                            Text(issue.reportedAt, style: .relative)
                             Text("ago")
                         }.font(.caption)
-                        Text("Restore the scheduled scanner’s access to its volume and state directory. Search still uses the published catalog.")
-                            .font(.caption)
+                        Text(issue.detail).font(.caption)
+                        if let runID = issue.runID {
+                            Text("Run ID \(runID.uuidString)").font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                        Text("Search still uses the published catalog.").font(.caption)
                     }
                     .foregroundStyle(.secondary)
                 }

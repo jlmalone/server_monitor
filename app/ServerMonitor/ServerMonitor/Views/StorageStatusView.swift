@@ -1392,8 +1392,8 @@ struct StorageStatusWindow: View {
 
     private func maintenanceDeferred(_ date: Date) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("Catalog scan deferred").font(.callout.weight(.semibold))
-            Text("Progress was saved (date, style: .relative) ago. Search uses the last published catalog.")
+            Text("Catalog maintenance deferred").font(.callout.weight(.semibold))
+            Text("Progress was saved \(date, style: .relative) ago. Search uses the last published catalog.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -1492,7 +1492,7 @@ struct StorageStatusWindow: View {
             lines += [issue.title, issue.detail, "Reported at \(formatter.string(from: issue.reportedAt))"]
             if let runID = issue.runID { lines.append("Run ID \(runID.uuidString)") }
         } else if let date = selectedMaintenance?.deferredAt {
-            lines.append("Catalog scan deferred at (formatter.string(from: date)). Published catalog retained.")
+            lines.append("Catalog maintenance deferred at \(formatter.string(from: date)). Published catalog retained.")
         } else {
             lines.append("No maintenance issue available for the selected catalog")
         }

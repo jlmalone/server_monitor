@@ -83,6 +83,8 @@ struct NetworkStatusWindow: View {
                                 Text("\(decision.profile) · \(decision.state)").fontWeight(.medium)
                                 Text(decision.startedAt).foregroundStyle(.secondary)
                                 if let generation = decision.targetGeneration { Text("Target policy generation \(generation)") }
+                                if let generation = decision.policyGeneration { Text("Policy generation \(generation) at decision") }
+                                if let attempt = decision.attempt { Text("Attempt \(attempt)") }
                                 if let reason = decision.reason { Text(reason) }
                                 if let duration = decision.elapsedMs { Text("Elapsed \(duration) ms") }
                                 ForEach(Array((decision.actions ?? []).enumerated()), id: \.offset) { _, action in

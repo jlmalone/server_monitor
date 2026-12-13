@@ -38,6 +38,8 @@ struct PostureHistory: Decodable {
         let profile: String
         let state: String
         let targetGeneration: Int?
+        let policyGeneration: Int?
+        let attempt: Int?
         let startedAt: String
         let elapsedMs: Int?
         let reason: String?

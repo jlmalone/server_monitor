@@ -116,13 +116,22 @@ struct NetworkAssessment: Decodable, Equatable {
 }
 struct NetworkObserved: Decodable, Equatable {
     var available: Bool?; var fresh: Bool?; var reason: String?; var internet: Bool?; var vpn: Bool?; var vpnState: String?; var tailscale: Bool?; var transferSafety: Bool?; var verdict: String?; var ageSeconds: Double?
-    enum CodingKeys: String, CodingKey { case available, fresh, reason, internet, vpn, vpnState, tailscale, transferSafety, transferProtectionBlocked, transferProtectionCheckedAt, generalEgressGuard, verdict, ageSeconds }
+    enum CodingKeys: String, CodingKey { case available, fresh, reason, internet, vpn, vpnState, tailscale, transferSafety, transferProtectionBlocked, transferProtectionCheckedAt, transferProtectionPolicyGeneration, generalEgressGuard, verdict, ageSeconds }
     var transferProtectionBlocked: Bool?
     var transferProtectionCheckedAt: String?
+    var transferProtectionPolicyGeneration: String?
     var generalEgressGuard: Bool?
-    var compact: String {
+    var compact: String { compact(currentPolicyGeneration: nil) }
+
+    func hasCurrentTransferEvidence(policyGeneration: String?) -> Bool {
+        guard let policyGeneration else { return false }
+        return policyGeneration == transferProtectionPolicyGeneration && fresh == true && transferSafety == true
+            && transferProtectionBlocked != nil && DarkmeshStatus.PFState.isFresh(transferProtectionCheckedAt)
+    }
+
+    func compact(currentPolicyGeneration: String?) -> String {
         var transfer = "transfer enforcement unverified"
-        if fresh == true, transferSafety == true, DarkmeshStatus.PFState.isFresh(transferProtectionCheckedAt),
+        if hasCurrentTransferEvidence(policyGeneration: currentPolicyGeneration),
            let blocked = transferProtectionBlocked {
             transfer = blocked ? "transfer block rules confirmed" : "transfer block rules cleared"
         }

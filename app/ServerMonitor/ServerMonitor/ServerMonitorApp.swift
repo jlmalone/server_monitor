@@ -408,7 +408,7 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
         if networkWindow == nil {
             let monitor = NetworkPostureMonitor()
             monitor.start()
-            let controller = NSHostingController(rootView: NetworkStatusWindow(monitor: monitor))
+            let controller = NSHostingController(rootView: NetworkStatusWindow(monitor: monitor, darkmesh: darkmesh))
             let window = NSWindow(contentViewController: controller)
             window.title = "Network Status"
             window.setContentSize(NSSize(width: 760, height: 600))

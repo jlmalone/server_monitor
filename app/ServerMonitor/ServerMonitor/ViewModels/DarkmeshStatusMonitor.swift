@@ -26,7 +26,7 @@ final class DarkmeshStatusMonitor: ObservableObject {
     private let statusFileURL = URL(fileURLWithPath: "/tmp/darkmesh-status.json")
     private let pollInterval: TimeInterval
     private let maximumStatusAge: TimeInterval
-    private var currentPolicyGeneration: String?
+    private(set) var currentPolicyGeneration: String?
     private var timer: Timer?
     private let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -63,6 +63,7 @@ final class DarkmeshStatusMonitor: ObservableObject {
     }
 
     func readNow() {
+        currentPolicyGeneration = nil
         guard FileManager.default.fileExists(atPath: statusFileURL.path) else {
             fileMissing = true
             status = nil

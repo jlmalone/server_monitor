@@ -2,13 +2,29 @@ import SwiftUI
 
 struct NetworkStatusWindow: View {
     @ObservedObject var monitor: NetworkPostureMonitor
+    @ObservedObject var darkmesh: DarkmeshStatusMonitor
     @State private var pendingPosture: NetworkPostureChoice?
     @State private var confirmingPosture = false
     @State private var selectedProfileID = ""
     @State private var historyExpanded = false
+    private var currentGeneration: String? {
+        monitor.staleReason == nil ? darkmesh.currentPolicyGeneration : nil
+    }
+    private var transferEvidenceExpired: Bool {
+        guard let observed = monitor.snapshot?.observed, observed.transferSafety == true else { return false }
+        return !observed.hasCurrentTransferEvidence(policyGeneration: currentGeneration)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack { Label("Network Status", systemImage: "point.3.connected.trianglepath.dotted").font(.headline); badge(monitor.posture, blocked: monitor.staleReason == nil && monitor.snapshot?.assessment?.state == "blocked"); Spacer(); if let date = monitor.lastUpdated { Text("Updated \(date, style: .relative) ago").font(.caption).foregroundStyle(.secondary) }; Button { monitor.refresh() } label: { Image(systemName: "arrow.clockwise") } }.padding(12)
+            HStack {
+                Label("Network Status", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
+                badge(transferEvidenceExpired ? .stale : monitor.posture,
+                      blocked: !transferEvidenceExpired && currentGeneration != nil && monitor.snapshot?.assessment?.state == "blocked")
+                Spacer()
+                if let date = monitor.lastUpdated { Text("Updated \(date, style: .relative) ago").font(.caption).foregroundStyle(.secondary) }
+                Button { monitor.refresh() } label: { Image(systemName: "arrow.clockwise") }
+            }.padding(12)
             Divider()
             if !monitor.configured { placeholder("Network Status is not configured", "Add ~/.config/server-monitor/network.json from config/network.example.json.") }
             else if let error = monitor.configurationError { placeholder("Configuration unavailable", error) }
@@ -112,19 +128,22 @@ struct NetworkStatusWindow: View {
         }
     }
     private var posture: some View {
-        GroupBox("Posture") {
+        let observed = monitor.snapshot?.observed
+        return GroupBox("Posture") {
             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 7) {
                 row("Desired", monitor.snapshot?.desired ?? "unavailable")
                 row("Applied", monitor.snapshot?.enforced ?? "unavailable")
-                row("Observed", monitor.snapshot?.observed?.compact ?? "unavailable")
-                row("Assessment", monitor.snapshot?.assessment.map { "\($0.severity) · \($0.reason)" } ?? "unknown")
+                row("Observed", observed?.compact(currentPolicyGeneration: currentGeneration) ?? "unavailable")
+                row("Assessment", transferEvidenceExpired ? "Transfer evidence unverified" :
+                    monitor.snapshot?.assessment.map { "\($0.severity) · \($0.reason)" } ?? "unknown")
                 if monitor.snapshot?.enforced == "vpn-only-block-on-loss" {
-                    row("All-traffic guard", monitor.snapshot?.observed?.generalEgressGuard == true ? "active" : "unverified or inactive")
+                    row("All-traffic guard", !transferEvidenceExpired && currentGeneration != nil &&
+                        observed?.generalEgressGuard == true ? "active" : "unverified or inactive")
                     Text("This local session stays selected until you apply another posture. Open the sensitive site only when the guard and VPN both show active.")
                         .font(.caption)
                         .foregroundStyle(.yellow)
                 }
-                if let assessment = monitor.snapshot?.assessment {
+                if let assessment = monitor.snapshot?.assessment, !transferEvidenceExpired {
                     assessmentRow("Required", values: assessment.required, expected: true)
                     assessmentRow("Preferred", values: assessment.preferred, expected: true)
                     assessmentRow("Forbidden", values: assessment.forbidden, expected: false)

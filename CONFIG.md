@@ -487,6 +487,11 @@ drive has gone unscanned.
   For a readable mapped copy up to 1 GiB, `Verify local bytes` explicitly
   compares its contents to the catalog SHA-256. The read has a 20-second
   budget, requires stable file identity, and leaves the catalog untouched.
+  The Availability filter applies to the current bounded search page. Use
+  Next page to continue even if no locations matched on this page. Missing
+  mappings and unchecked paths appear as unknown. The copy group also counts
+  distinct mapped local drives with a matching byte verification on that page
+  in the last five minutes. The count describes past verification.
 - `sqliteCatalog`: CHOAM's existing Sietch catalog index (`files`, `files_fts`,
   `catalog_sources`). Name/path uses an FTS phrase. CID and Hash use exact matches.
   Search spans every machine/drive already in this index.

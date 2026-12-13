@@ -697,7 +697,9 @@ private final class InfrastructureSupervisor {
                 self.jobLastCompletionScope.removeValue(forKey: job.id)
                 if self.jobOwnership[job.id]?.runID == run.runID {
                     var updated = self.jobOwnership
-                    if result.timedOut {
+                    if result.definitelyNotLaunched {
+                        updated.removeValue(forKey: job.id)
+                    } else if result.timedOut {
                         updated[job.id]?.terminationReason = "Job exceeded its deadline"
                     } else if result.localGroupMayRemain {
                         updated[job.id]?.terminationReason = "Local process group may still contain live processes"
@@ -712,12 +714,13 @@ private final class InfrastructureSupervisor {
                     } else {
                         updated.removeValue(forKey: job.id)
                     }
-                    if self.persistJobOwnership(updated), updated[job.id] == nil {
+                    if self.persistJobOwnership(updated), updated[job.id] == nil, !result.definitelyNotLaunched {
                         self.jobLastCompletionScope[job.id] = completionScope
                     }
                 }
                 if result.timedOut { self.jobTimedOut.insert(job.id) } else { self.jobTimedOut.remove(job.id) }
-                self.log("job \(job.id) exited \(result.status)\(result.timedOut ? " (timeout)" : "")")
+                let outcome = result.definitelyNotLaunched ? "did not launch" : "returned status \(result.status)"
+                self.log("job \(job.id) \(outcome)\(result.timedOut ? " (timeout)" : "")")
                 self.writeStatus()
                 self.drainScheduledJobs()
             }

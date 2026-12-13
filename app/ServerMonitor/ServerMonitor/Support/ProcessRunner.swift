@@ -68,6 +68,7 @@ struct ProcessRunResult {
     var localGroupMayRemain = false
     var outputComplete = false
     var outputReachedEOF = false
+    var definitelyNotLaunched = false
 
     var succeeded: Bool { !timedOut && status == 0 }
 
@@ -164,7 +165,7 @@ enum ProcessRunner {
         }
         let deadline = admittedDeadline ?? (DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000))))
         if DispatchTime.now() >= deadline {
-            return ProcessRunResult(status: -1, data: Data(), timedOut: true)
+            return ProcessRunResult(status: -1, data: Data(), timedOut: true, definitelyNotLaunched: true)
         }
 
         var environment = ProcessInfo.processInfo.environment
@@ -205,13 +206,13 @@ enum ProcessRunner {
                 return failure("cancelled")
             }
             if DispatchTime.now() >= deadline {
-                return ProcessRunResult(status: -1, data: Data(), timedOut: true)
+                return ProcessRunResult(status: -1, data: Data(), timedOut: true, definitelyNotLaunched: true)
             }
             try process.run()
             try? writer.close()
             processStarted?(process)
         } catch {
-            return failure("spawn failed: \(error.localizedDescription)")
+            return failure("spawn failed: \(error.localizedDescription)", definitelyNotLaunched: false)
         }
 
         var data = Data()
@@ -310,7 +311,8 @@ enum ProcessRunner {
         return nil
     }
 
-    private static func failure(_ message: String) -> ProcessRunResult {
-        ProcessRunResult(status: 127, data: Data(message.utf8), timedOut: false)
+    private static func failure(_ message: String, definitelyNotLaunched: Bool = true) -> ProcessRunResult {
+        ProcessRunResult(status: 127, data: Data(message.utf8), timedOut: false,
+                         definitelyNotLaunched: definitelyNotLaunched)
     }
 }

@@ -51,9 +51,9 @@ struct DarkmeshStatusView: View {
                 .font(.headline)
             Spacer()
             if let s = monitor.status {
-                let protected = s.verdict == "GO" && s.servicesHealthy
-                let label = protected
-                    ? "Protected"
+                let profileSatisfied = s.verdict == "GO" && s.servicesHealthy
+                let label = profileSatisfied
+                    ? "Profile satisfied"
                     : (s.verdict == "GO" ? "Supervisor degraded" : "\(s.verdictEmoji) \(s.verdict)")
                 let color = s.servicesHealthy ? s.verdictColor : Color.red
                 Text(label)

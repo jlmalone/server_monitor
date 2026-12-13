@@ -200,6 +200,7 @@ struct CatalogRootObservation: Codable, Identifiable, Sendable {
     let exchangedAt: String
     let withdrawn: Int
     let lastScanMillis: Int64?
+    let snapshotKind: String?
 }
 
 struct CatalogIndexObservation: Codable, Identifiable, Sendable {
@@ -427,17 +428,36 @@ final class StorageMonitor: ObservableObject {
             SELECT origin, root, revision, observed_at AS observedAt, exchanged_at AS exchangedAt, withdrawn
             FROM offline_roots ORDER BY origin, root LIMIT 33;
             """
-            let withFreshness = """
+            let receiptMatches = """
+            s.origin=r.origin AND s.root=r.root AND s.revision=r.revision AND s.recorded_at=r.observed_at
+                AND s.digest=r.digest AND r.withdrawn=0
+            """
+            func withFreshness(includeSnapshotKind: Bool) -> String {
+                let snapshot = includeSnapshotKind ? """
+                   ,(SELECT k.snapshot_kind FROM offline_scan_receipts AS s
+                     LEFT JOIN offline_scan_snapshot_kinds AS k
+                     ON k.origin=s.origin AND k.root=s.root AND k.peer=s.peer
+                        AND k.digest=s.digest AND k.validated_at_ms=s.validated_at_ms
+                     WHERE \(receiptMatches) ORDER BY s.validated_at_ms DESC, s.peer LIMIT 1) AS snapshotKind
+                """ : ""
+                return """
             SELECT r.origin, r.root, r.revision, r.observed_at AS observedAt, r.exchanged_at AS exchangedAt, r.withdrawn,
                    (SELECT MAX(s.validated_at_ms) FROM offline_scan_receipts AS s
-                    WHERE s.origin=r.origin AND s.root=r.root AND s.revision=r.revision AND s.recorded_at=r.observed_at
-                      AND s.digest=r.digest AND r.withdrawn=0) AS lastScanMillis
+                    WHERE \(receiptMatches)) AS lastScanMillis
+                   \(snapshot)
             FROM offline_roots AS r ORDER BY r.origin, r.root LIMIT 33;
             """
+            }
             let readDeadline = ProcessInfo.processInfo.systemUptime + min(2, remaining)
             let command = [source.sqlite ?? "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 500", source.path]
-            var result = ProcessRunner.run(command + [withFreshness], timeout: min(2, remaining),
+            var result = ProcessRunner.run(command + [withFreshness(includeSnapshotKind: true)], timeout: min(2, remaining),
                                            maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
+            if !result.succeeded, result.output.contains("no such table: offline_scan_snapshot_kinds"),
+               readDeadline - ProcessInfo.processInfo.systemUptime > 0.1, !Task.isCancelled {
+                result = ProcessRunner.run(command + [withFreshness(includeSnapshotKind: false)],
+                                           timeout: readDeadline - ProcessInfo.processInfo.systemUptime,
+                                           maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
+            }
             let remainingAfterRead = readDeadline - ProcessInfo.processInfo.systemUptime
             if !result.succeeded, remainingAfterRead > 0.1, !Task.isCancelled {
                 result = ProcessRunner.run(command + [query], timeout: remainingAfterRead,
@@ -1554,7 +1574,14 @@ struct StorageStatusWindow: View {
         let scanDate = Date(timeIntervalSince1970: Double(millis) / 1000)
         guard scanDate <= now else { return revision }
         let scanAge = interval.string(from: now.timeIntervalSince(scanDate)) ?? "0s"
-        return "\(revision) · last successful scan \(scanAge) ago"
+        let validationLabel: String
+        switch root.snapshotKind {
+        case "APFS_SNAPSHOT": validationLabel = "APFS snapshot validated"
+        case "BTRFS_SNAPSHOT": validationLabel = "Btrfs snapshot validated"
+        case "ZFS_SNAPSHOT": validationLabel = "ZFS snapshot validated"
+        default: validationLabel = "last successful scan"
+        }
+        return "\(revision) · \(validationLabel) \(scanAge) ago"
     }
 
     private var overview: some View {

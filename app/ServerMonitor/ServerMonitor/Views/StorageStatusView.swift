@@ -139,6 +139,7 @@ final class StorageMonitor: ObservableObject {
     @Published var message = ""
     private var timer: AnyCancellable?
     private var refreshTask: Task<Void, Never>?
+    private var nextPeerAddress: String?
 
     init() {
         refreshLocal()
@@ -159,13 +160,33 @@ final class StorageMonitor: ObservableObject {
         busy = true
         message = "Reading mounted drives…"
         let config = StorageConfiguration.load()
-        let hosts = includePeers ? (config.hosts ?? []).filter { host in
-            peerID == nil || peerID == "host:\(host.address)"
-        } : []
-        let cached = machines
+        var addresses = Set<String>()
+        let configured = (config.hosts ?? []).filter {
+            !$0.address.isEmpty && !$0.ssh.isEmpty && addresses.insert($0.address).inserted
+        }
+        let configuredTargets = Dictionary(uniqueKeysWithValues: configured.map { ("host:\($0.address)", $0.ssh) })
+        let cached = machines.filter { $0.id == "local" || configuredTargets[$0.id] == $0.name }
+        var rowsAtStart = cached
+        let cachedIDs = Set(cached.map(\.id))
+        rowsAtStart += configured.compactMap { host in
+            let id = "host:\(host.address)"
+            return cachedIDs.contains(id) ? nil : StorageMachine(id: id, name: host.ssh, state: "Never observed")
+        }
+        machines = rowsAtStart
+        let hosts: [StorageConfiguration.Host]
+        if !includePeers {
+            hosts = []
+        } else if let peerID {
+            hosts = configured.filter { "host:\($0.address)" == peerID }
+        } else if let nextPeerAddress, let start = configured.firstIndex(where: { $0.address == nextPeerAddress }) {
+            hosts = Array(configured[start...]) + Array(configured[..<start])
+        } else {
+            hosts = configured
+        }
+        let initialRows = rowsAtStart
         refreshTask = Task.detached { [weak self] in
             let deadline = ProcessInfo.processInfo.systemUptime + 20
-            var rows = cached
+            var rows = initialRows
             if peerID == nil {
                 let local = ProcessRunner.run(["/bin/df", "-Pk"], timeout: 5, shouldCancel: { Task.isCancelled })
                 let localName = Host.current().localizedName ?? "This Mac"
@@ -173,14 +194,14 @@ final class StorageMonitor: ObservableObject {
                 if !Task.isCancelled { await self?.publish(rows) }
             }
 
-            var visited = Set<String>()
+            var nextAddress: String?
             var budgetReached = false
-            for host in hosts {
-                if Task.isCancelled { break }
-                guard !host.address.isEmpty, !host.ssh.isEmpty, visited.insert(host.address).inserted else { continue }
+            for (index, host) in hosts.enumerated() {
+                if Task.isCancelled { nextAddress = host.address; break }
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                guard visited.count <= 32, remaining > 4 else {
+                guard index < 32, remaining > 4 else {
                     budgetReached = true
+                    nextAddress = host.address
                     break
                 }
                 let run = ProcessRunner.run(
@@ -189,13 +210,14 @@ final class StorageMonitor: ObservableObject {
                     includeStandardError: false,
                     shouldCancel: { Task.isCancelled }
                 )
-                if Task.isCancelled { break }
+                if Task.isCancelled { nextAddress = host.address; break }
                 Self.update(&rows, id: "host:\(host.address)", name: host.ssh, result: run)
                 await self?.publish(rows)
             }
             await self?.finishRefresh(
                 cancelled: Task.isCancelled, budgetReached: budgetReached,
-                peerUnavailable: peerID != nil && hosts.isEmpty
+                peerUnavailable: peerID != nil && hosts.isEmpty,
+                advancesPeerCursor: includePeers && peerID == nil, nextAddress: nextAddress
             )
         }
     }
@@ -203,7 +225,10 @@ final class StorageMonitor: ObservableObject {
         guard refreshTask?.isCancelled == false else { return }
         machines = rows
     }
-    private func finishRefresh(cancelled: Bool, budgetReached: Bool, peerUnavailable: Bool) {
+    private func finishRefresh(
+        cancelled: Bool, budgetReached: Bool, peerUnavailable: Bool, advancesPeerCursor: Bool, nextAddress: String?
+    ) {
+        if advancesPeerCursor { nextPeerAddress = nextAddress }
         if !cancelled {
             if peerUnavailable {
                 message = "This machine is no longer configured for storage refresh."
@@ -220,11 +245,11 @@ final class StorageMonitor: ObservableObject {
         _ rows: inout [StorageMachine], id: String, name: String, result: ProcessRunResult
     ) {
         var row = rows.first { $0.id == id } ?? StorageMachine(id: id, name: name, state: "Unavailable")
-        let drives = result.succeeded ? Self.drives(result.output) : []
+        let drives = result.succeeded && result.outputComplete ? Self.drives(result.output) : []
         if drives.isEmpty {
             row.state = row.observed == nil ? "Unavailable" : "Showing last reading"
         } else {
-            row.state = id == "local" ? "This Mac" : "Online"
+            row.state = "Storage read"
             row.drives = drives
             row.observed = Date()
         }
@@ -633,7 +658,10 @@ struct StorageStatusWindow: View {
                         Label(machine.name, systemImage: machine.id == "local" ? "laptopcomputer" : "desktopcomputer")
                         Spacer()
                         Text(machine.state).font(.caption).foregroundStyle(.secondary)
-                        if let observed = machine.observed { Text(observed, style: .time).font(.caption2).foregroundStyle(.secondary) }
+                        if let observed = machine.observed {
+                            Text("Observed \(observed, style: .relative) ago")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
                         if machine.id.hasPrefix("host:") {
                             Button("Refresh") { monitor.refresh(peerID: machine.id) }
                                 .buttonStyle(.borderless)

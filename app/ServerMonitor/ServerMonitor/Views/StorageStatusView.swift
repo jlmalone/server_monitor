@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -290,6 +291,7 @@ struct CatalogHit: Codable, Identifiable {
     var catalogScope: String? = nil
     var localAvailability: String? = nil
     var availabilityCheckedAt: Date? = nil
+    var localVerificationAvailable: Bool? = nil
 }
 
 struct CatalogPage: Encodable {
@@ -479,7 +481,9 @@ enum CatalogReader {
                   let scope = hit.catalogScope, let binding = bindingsByScope[scope],
                   let rootPath = binding.localRootPath, let volume = binding.localVolumeUUID else { return hit }
             var checked = hit
-            checked.localAvailability = localAvailability(hit, rootPath: rootPath, volume: volume)
+            let (file, availability) = localLocation(hit, rootPath: rootPath, volume: volume)
+            checked.localAvailability = availability
+            checked.localVerificationAvailable = file != nil && hit.size <= localVerificationByteLimit
             checked.availabilityCheckedAt = Date()
             return checked
         }
@@ -490,28 +494,81 @@ enum CatalogReader {
                            revisionToken: revisionToken)
     }
 
-    private static func localAvailability(_ hit: CatalogHit, rootPath: String, volume: UUID) -> String {
+    private static let localVerificationByteLimit: Int64 = 1024 * 1024 * 1024
+
+    private static func localLocation(_ hit: CatalogHit, rootPath: String, volume: UUID) -> (URL?, String) {
         let root = URL(fileURLWithPath: rootPath).standardizedFileURL
         guard rootPath.hasPrefix("/"), root.path == rootPath,
               root.resolvingSymlinksInPath().path == root.path,
               let rootInfo = try? root.resourceValues(forKeys: [.isDirectoryKey, .volumeIsLocalKey, .volumeUUIDStringKey]),
               rootInfo.isDirectory == true, rootInfo.volumeIsLocal == true,
               rootInfo.volumeUUIDString.flatMap(UUID.init(uuidString:)) == volume else {
-            return "Mapped local volume unavailable or unverified"
+            return (nil, "Mapped local volume unavailable or unverified")
         }
         let components = hit.path.split(separator: "/", omittingEmptySubsequences: false)
         guard !components.isEmpty, components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-              !hit.path.utf8.contains(0) else { return "Catalog path unavailable for local check" }
+              !hit.path.utf8.contains(0) else { return (nil, "Catalog path unavailable for local check") }
         let file = components.reduce(root) { $0.appendingPathComponent(String($1)) }
         guard file.path == file.resolvingSymlinksInPath().path,
               let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isReadableKey, .fileSizeKey, .volumeUUIDStringKey]),
               info.isRegularFile == true,
               info.volumeUUIDString.flatMap(UUID.init(uuidString:)) == volume else {
-            return "File unavailable at mapped location"
+            return (nil, "File unavailable at mapped location")
         }
-        guard info.isReadable == true else { return "File is not readable at mapped location" }
-        guard let size = info.fileSize, Int64(size) == hit.size else { return "Local file size differs" }
-        return "Local path readable and size matches"
+        guard info.isReadable == true else { return (nil, "File is not readable at mapped location") }
+        guard let size = info.fileSize, Int64(size) == hit.size else { return (nil, "Local file size differs") }
+        return (file, "Local path readable and size matches")
+    }
+
+    static func verifyLocalCopy(_ hit: CatalogHit, in source: StorageConfiguration.Catalog) -> String {
+        guard source.kind == "offlineCatalog", let scope = hit.catalogScope,
+              hit.size >= 0, hit.size <= localVerificationByteLimit,
+              hit.cid.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+              let binding = (source.physicalDevices ?? []).first(where: {
+                  "\($0.origin.uuidString.lowercased())/\($0.root.uuidString.lowercased())" == scope
+              }), let root = binding.localRootPath, let volume = binding.localVolumeUUID else {
+            return "Local byte verification unavailable"
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
+        let (location, issue) = localLocation(hit, rootPath: root, volume: volume)
+        guard let location else { return issue }
+        let fd = Darwin.open(location.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return "Could not open the mapped file" }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard fstat(fd, &before) == 0, (before.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              before.st_size == hit.size else { return "File changed before verification" }
+        var hash = SHA256()
+        var remaining = hit.size
+        do {
+            while remaining > 0 {
+                guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else {
+                    return "Byte verification did not finish within its budget"
+                }
+                guard let bytes = try handle.read(upToCount: Int(min(remaining, 256 * 1024))), !bytes.isEmpty else {
+                    return "File changed while being read"
+                }
+                hash.update(data: bytes)
+                remaining -= Int64(bytes.count)
+            }
+        } catch { return "Could not read the mapped file" }
+        var after = stat()
+        var current = stat()
+        guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline,
+              localLocation(hit, rootPath: root, volume: volume).0 == location,
+              fstat(fd, &after) == 0, lstat(location.path, &current) == 0,
+              (current.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              after.st_dev == current.st_dev, after.st_ino == current.st_ino,
+              before.st_size == after.st_size, after.st_size == current.st_size,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+              before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+              after.st_ctimespec.tv_sec == current.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == current.st_ctimespec.tv_nsec else {
+            return "File identity or availability changed during verification"
+        }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return digest == hit.cid ? "Local bytes match the catalog SHA-256" : "Local bytes differ from the catalog SHA-256"
     }
     static func failure(_ message: String) -> NSError { NSError(domain: "Storage", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     static func flat(_ source: StorageConfiguration.Catalog, query: String, cursor: Int64) throws -> CatalogPage {
@@ -563,6 +620,9 @@ final class CatalogSearchModel: ObservableObject {
     @Published var busy = false
     @Published var note = "Search the existing index. No catalog rebuild or file scan runs automatically."
     @Published var more = false
+    @Published private(set) var verifyingID: Int64?
+    @Published private(set) var localVerification: [Int64: (message: String, checkedAt: Date)] = [:]
+    private var verificationTask: Task<Void, Never>?
     private var cursor: Int64 = 0
     private var revisionToken: String?
     private var generation = UUID()
@@ -571,7 +631,39 @@ final class CatalogSearchModel: ObservableObject {
     private var activeSource = ""
 
     init() { selected = sources.first?.id ?? "" }
-    func invalidate() { generation = UUID(); busy = false; hits = []; more = false; cursor = 0; revisionToken = nil }
+    func invalidate() {
+        resetVerification()
+        generation = UUID()
+        busy = false
+        hits = []
+        more = false
+        cursor = 0
+        revisionToken = nil
+    }
+
+    private func resetVerification() {
+        verificationTask?.cancel()
+        verificationTask = nil
+        verifyingID = nil
+        localVerification = [:]
+    }
+
+    func verify(_ hit: CatalogHit) {
+        guard verifyingID == nil, hit.localVerificationAvailable == true,
+              let source = sources.first(where: { $0.id == selected }) else { return }
+        verifyingID = hit.id
+        let token = generation
+        verificationTask = Task.detached { [weak self] in
+            let result = CatalogReader.verifyLocalCopy(hit, in: source)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.localVerification[hit.id] = (result, Date())
+                self.verifyingID = nil
+                self.verificationTask = nil
+            }
+        }
+    }
     func search(next: Bool = false) {
         guard !busy, let source = sources.first(where: { $0.id == selected }) else { return }
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -580,6 +672,7 @@ final class CatalogSearchModel: ObservableObject {
         let start = continuing ? cursor : 0
         let expectedRevision = continuing ? revisionToken : nil
         activeQuery = text; activeSource = selected; activeMode = mode
+        resetVerification()
         busy = true; hits = []; more = false
         let token = UUID(); generation = token
         let searchMode = mode
@@ -761,6 +854,14 @@ struct StorageStatusWindow: View {
                     Text("\(availability) · Checked \(checked, style: .relative) ago").font(.caption2)
                 } else {
                     Text("Availability unknown").font(.caption2)
+                }
+                if hit.localVerificationAvailable == true {
+                    Button(search.verifyingID == hit.id ? "Verifying…" : "Verify local bytes") { search.verify(hit) }
+                        .buttonStyle(.borderless)
+                        .disabled(search.verifyingID != nil || search.busy)
+                }
+                if let verification = search.localVerification[hit.id] {
+                    Text("\(verification.message) · Checked \(verification.checkedAt, style: .relative) ago").font(.caption2)
                 }
             } else {
                 Text("Historical catalog date \(hit.date)").font(.caption2)

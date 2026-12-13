@@ -448,6 +448,9 @@ private topology belong in tracked configuration.
   displayed rows with both fields, search checks local paths and reports
   readable regular files whose size and volume agree with the mapping. The
   check is local metadata only and does not reread the file contents.
+  For a readable mapped copy up to 1 GiB, `Verify local bytes` explicitly
+  compares its contents to the catalog SHA-256. The read has a 20-second
+  budget, requires stable file identity, and leaves the catalog untouched.
 - `sqliteCatalog`: CHOAM's existing Sietch catalog index (`files`, `files_fts`,
   `catalog_sources`). Name/path uses an FTS phrase. CID and Hash use exact matches.
   Search spans every machine/drive already in this index.

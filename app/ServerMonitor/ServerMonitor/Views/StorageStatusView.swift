@@ -80,6 +80,7 @@ fileprivate struct CatalogMaintenanceReport: Decodable {
         let freshAt: Date
         let issue: Issue?
         let succeededAt: Date?
+        let deferredAt: Date?
     }
 
     let schema: Int
@@ -134,8 +135,9 @@ fileprivate struct CatalogMaintenanceReport: Decodable {
         let parser = ISO8601DateFormatter()
         guard let reportTime = timestamp.flatMap({ parser.date(from: $0) }),
               (0...90).contains(now.timeIntervalSince(reportTime)) else { return nil }
-        func assessment(issue: Issue? = nil, succeededAt: Date? = nil) -> Assessment {
-            Assessment(sourceID: sourceID, incidentKey: key, freshAt: reportTime, issue: issue, succeededAt: succeededAt)
+        func assessment(issue: Issue? = nil, succeededAt: Date? = nil, deferredAt: Date? = nil) -> Assessment {
+            Assessment(sourceID: sourceID, incidentKey: key, freshAt: reportTime,
+                       issue: issue, succeededAt: succeededAt, deferredAt: deferredAt)
         }
         let jobs = scheduledJobs.filter { $0.id == jobID }
         guard jobs.count <= 1 else { return nil }
@@ -161,6 +163,9 @@ fileprivate struct CatalogMaintenanceReport: Decodable {
         }
         if status == 0 && job.terminationUncertain == false && job.runID == nil {
             return assessment(succeededAt: date)
+        }
+        if status == 75 && job.terminationUncertain == false && job.runID == nil {
+            return assessment(deferredAt: date)
         }
         return nil
     }
@@ -1377,8 +1382,21 @@ struct StorageStatusWindow: View {
         .onDisappear { monitor.stop(); search.invalidate() }
     }
 
+    private var selectedMaintenance: CatalogMaintenanceReport.Assessment? {
+        incidentMonitor.maintenanceAssessments.first { $0.sourceID == search.selected }
+    }
+
     private var maintenanceIssue: CatalogMaintenanceReport.Issue? {
-        incidentMonitor.maintenanceAssessments.first { $0.sourceID == search.selected }?.issue
+        selectedMaintenance?.issue
+    }
+
+    private func maintenanceDeferred(_ date: Date) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Catalog scan deferred").font(.callout.weight(.semibold))
+            Text("Progress was saved (date, style: .relative) ago. Search uses the last published catalog.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var incidentCenter: some View {
@@ -1473,6 +1491,8 @@ struct StorageStatusWindow: View {
         if let issue = maintenanceIssue {
             lines += [issue.title, issue.detail, "Reported at \(formatter.string(from: issue.reportedAt))"]
             if let runID = issue.runID { lines.append("Run ID \(runID.uuidString)") }
+        } else if let date = selectedMaintenance?.deferredAt {
+            lines.append("Catalog scan deferred at (formatter.string(from: date)). Published catalog retained.")
         } else {
             lines.append("No maintenance issue available for the selected catalog")
         }
@@ -1576,6 +1596,8 @@ struct StorageStatusWindow: View {
                 if let issue = maintenanceIssue {
                     Button(issue.title) { section = .catalog }.buttonStyle(.borderless)
                     Text(issue.detail).foregroundStyle(.secondary)
+                } else if let date = selectedMaintenance?.deferredAt {
+                    maintenanceDeferred(date)
                 } else {
                     Text("No catalog maintenance issue available").foregroundStyle(.secondary)
                 }
@@ -1681,6 +1703,8 @@ struct StorageStatusWindow: View {
                         Text("Search still uses the published catalog.").font(.caption)
                     }
                     .foregroundStyle(.secondary)
+                } else if let date = selectedMaintenance?.deferredAt {
+                    maintenanceDeferred(date)
                 }
                 HStack {
                     TextField("Search all indexed machines and drives", text: $search.query).onSubmit { search.search() }.disabled(search.busy)

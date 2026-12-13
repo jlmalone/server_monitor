@@ -488,8 +488,8 @@ reading if an index is temporarily unavailable. Overview, Diagnostics and
 read times are distinct. An old revision does not prove that an unchanged
 drive has gone unscanned.
 
-- `offlineCatalog`: a local CHOAM offline index. To show the last scheduled
-  permission failure, set `maintenanceJobID` to the catalog maintenance job's
+- `offlineCatalog`: a local CHOAM offline index. To show scheduled
+  permission failures or deferred scans, set `maintenanceJobID` to the catalog maintenance job's
   exact Infrastructure Agent ID. With a custom supervisor status file, also
   set `maintenanceStatusPath` to its absolute local path. The app checks
   configured local supervisor reports while running and on Refresh.

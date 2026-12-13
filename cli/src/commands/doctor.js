@@ -102,6 +102,10 @@ function supervisor(path, now) {
       runID: job.runID ?? null,
       lastRunAt: job.lastRunAt ?? null,
       lastExitStatus: job.lastExitStatus ?? null,
+      deferredAt: value.configLoaded === true && job.running === false && job.lastExitStatus === 75 &&
+        job.terminationUncertain === false && job.runID == null &&
+        typeof job.lastRunAt === 'string' && Date.parse(job.lastRunAt) <= Date.parse(value.timestamp)
+        ? job.lastRunAt : null,
       scheduledSlotCost: job.scheduledSlotCost ?? null,
       completionScope: job.completionScope ?? null,
       lastCompletionScope: job.lastCompletionScope ?? null,
@@ -184,7 +188,7 @@ function catalogs(path, agent) {
     if (item.maintenanceStatusPath) return { name, jobID, state: 'custom-status-source-unread' };
     if (agent.state !== 'current') return { name, jobID, state: 'supervisor-observation-unavailable' };
     const job = agent.jobs.find(candidate => candidate.id === jobID);
-    if (job) return { name, state: 'job-observed', observedAt: agent.observedAt, job };
+    if (job) return { name, state: 'job-observed', observedAt: agent.observedAt, job, deferredAt: job.deferredAt };
     const runID = Object.hasOwn(agent.removedJobHolds, jobID) ? agent.removedJobHolds[jobID] : null;
     return { name, jobID, runID, state: runID ? 'removed-job-holds-admission' : 'job-unobserved' };
   });

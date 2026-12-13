@@ -34,6 +34,12 @@ struct VersionsView: View {
                                     Text("Running version differs from the installed version")
                                         .font(.caption2).foregroundStyle(.secondary)
                                 }
+                                if let installedIdentity = c.installedIdentity {
+                                    identityRow("Installed identity", installedIdentity)
+                                }
+                                if let runningIdentity = c.runningIdentity {
+                                    identityRow("Running identity", runningIdentity)
+                                }
                             }
                         }
                         HStack {
@@ -65,6 +71,11 @@ struct VersionsView: View {
                     .padding(.vertical, 6)
             }
         }
+    }
+
+    private func identityRow(_ label: String, _ identity: ReleaseIdentityComparison) -> some View {
+        row(label, "source \(identity.source.rawValue) · artifact \(identity.artifact.rawValue)",
+            failed: identity.source == .differs || identity.artifact == .differs)
     }
 
     /// Always-visible line naming the app and its version/build.

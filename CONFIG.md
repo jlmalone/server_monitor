@@ -345,6 +345,8 @@ Schema (`config/versions.example.json`):
 | `releaseManifestPath` | optional absolute path to a local copy of the tap's `darkmesh-release-manifest.json` |
 | `components[].manifestComponent` | optional exact component key in the manifest, such as `choam`. Configure `command` to report the installed version only |
 | `components[].runningCommand` | optional argv that reports the version of the running service, using the same version string format as the installed check |
+| `components[].commandOutput` | optional `releaseIdentity` to decode a structured installed release observation |
+| `components[].runningCommandOutput` | optional `releaseIdentity` to decode a structured running release observation |
 
 The first non-empty line of stdout becomes the version string; a nonzero exit or
 empty output shows as `unavailable` in red. Commands run **lazily**: the first time
@@ -360,6 +362,12 @@ With a manifest component configured, the section shows packaged and running
 versions alongside the installed version. Missing evidence is shown as unknown.
 Reported version strings are compared literally. Matching strings do not
 establish artifact identity or upgrade and rollback compatibility.
+
+Structured probes emit one JSON object with schema `1`, a `version`, and
+optional `sourceCommit` and `artifactSha256` values. Supply only independently
+observed values. The hash must identify the release archive recorded in the
+manifest, since the hash of an extracted executable measures different bytes.
+The panel reports each identity field as matching, different, or unknown.
 
 Good version sources: a brew package (`brew list --versions <name> | awk '{print
 $NF}'`), a checkout's revision (`git -C <path> describe --tags --always --dirty`),

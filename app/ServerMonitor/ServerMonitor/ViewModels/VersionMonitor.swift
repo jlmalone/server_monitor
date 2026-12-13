@@ -18,11 +18,14 @@ import SwiftUI
 /// One external component whose version we surface. `command` prints the version
 /// on stdout; the first non-empty line is displayed.
 struct VersionComponent: Codable, Identifiable {
+    enum Output: String, Codable { case text, releaseIdentity }
     var label: String
     var command: [String]   // argv; first line of stdout = version string
     var enabled: Bool?
     var manifestComponent: String?
     var runningCommand: [String]?
+    var commandOutput: Output?
+    var runningCommandOutput: Output?
     var id: String { label }
 }
 
@@ -66,6 +69,34 @@ private struct PackagedVersions: Decodable {
     }
 }
 
+private struct ObservedRelease: Decodable {
+    let schema: Int
+    let version: String
+    let sourceCommit: String?
+    let artifactSha256: String?
+
+    var isValid: Bool {
+        schema == 1 && !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (sourceCommit.map { $0.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil } ?? true)
+            && (artifactSha256.map { $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil } ?? true)
+    }
+}
+
+struct ReleaseIdentityComparison {
+    enum Result: String { case matches, differs, unknown }
+    let source: Result
+    let artifact: Result
+
+    fileprivate init(observed: ObservedRelease?, packaged: PackagedVersions.Component?) {
+        func compare(_ observed: String?, _ expected: String?) -> Result {
+            guard let observed, let expected else { return .unknown }
+            return observed == expected ? .matches : .differs
+        }
+        source = compare(observed?.sourceCommit, packaged?.sourceCommit)
+        artifact = compare(observed?.artifactSha256, packaged?.artifactSha256)
+    }
+}
+
 /// Resolved version for display.
 struct ComponentVersion: Identifiable {
     let id: String
@@ -75,6 +106,8 @@ struct ComponentVersion: Identifiable {
     var packaged: String? = nil
     var running: String? = nil
     var comparesRelease: Bool = false
+    var installedIdentity: ReleaseIdentityComparison? = nil
+    var runningIdentity: ReleaseIdentityComparison? = nil
 }
 
 @MainActor
@@ -120,18 +153,21 @@ final class VersionMonitor: ObservableObject {
             var out: [ComponentVersion] = []
             var runningAllowance: TimeInterval = 10
             for c in comps {
-                let version = Self.readVersion(c.command, timeout: 30)
-                var running: String?
+                let installed = Self.readVersion(c.command, format: c.commandOutput, timeout: 30)
+                let packaged = c.manifestComponent.flatMap { manifest?.components[$0] }
+                var running: ObservedRelease?
                 if c.manifestComponent != nil, let command = c.runningCommand, runningAllowance > 0 {
                     let started = DispatchTime.now().uptimeNanoseconds
-                    running = Self.readVersion(command, timeout: min(3, runningAllowance))
+                    running = Self.readVersion(command, format: c.runningCommandOutput, timeout: min(3, runningAllowance))
                     runningAllowance -= Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
                 }
                 out.append(ComponentVersion(
                     id: c.label, label: c.label,
-                    version: version, failed: version == nil,
-                    packaged: c.manifestComponent.flatMap { manifest?.components[$0]?.version },
-                    running: running, comparesRelease: c.manifestComponent != nil))
+                    version: installed?.version, failed: installed == nil,
+                    packaged: packaged?.version,
+                    running: running?.version, comparesRelease: c.manifestComponent != nil,
+                    installedIdentity: ReleaseIdentityComparison(observed: installed, packaged: packaged),
+                    runningIdentity: ReleaseIdentityComparison(observed: running, packaged: packaged)))
             }
             let final = out
             await MainActor.run { [weak self] in
@@ -144,13 +180,21 @@ final class VersionMonitor: ObservableObject {
         }
     }
 
-    private nonisolated static func readVersion(_ command: [String], timeout: TimeInterval) -> String? {
+    private nonisolated static func readVersion(
+        _ command: [String], format: VersionComponent.Output?, timeout: TimeInterval
+    ) -> ObservedRelease? {
         guard !command.isEmpty else { return nil }
         let result = ProcessRunner.run(command, timeout: timeout, includeStandardError: false, maxOutputBytes: 8192)
         guard result.succeeded else { return nil }
+        if format == .releaseIdentity {
+            guard let observation = try? JSONDecoder().decode(ObservedRelease.self, from: result.data),
+                  observation.isValid else { return nil }
+            return observation
+        }
         let line = result.output.split(separator: "\n", omittingEmptySubsequences: true).first
             .map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return line.flatMap { $0.isEmpty ? nil : $0 }
+        guard let line, !line.isEmpty else { return nil }
+        return ObservedRelease(schema: 1, version: line, sourceCommit: nil, artifactSha256: nil)
     }
 
     /// Load versions the first time only; safe to call whenever the panel appears.

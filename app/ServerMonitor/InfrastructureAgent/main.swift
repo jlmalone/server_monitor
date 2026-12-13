@@ -74,6 +74,7 @@ private struct JobStatus: Encodable {
     let lastRunAt: String?
     let lastExitStatus: Int32?
     let timedOut: Bool
+    let lastLaunchSkipped: Bool?
     let runID: UUID?
     let terminationUncertain: Bool
     let terminationReason: String?
@@ -165,6 +166,7 @@ private final class InfrastructureSupervisor {
     private var activeJobProcesses: [String: Process] = [:]
     private var jobLastRun: [String: String] = [:]
     private var jobLastExit: [String: Int32] = [:]
+    private var jobLastLaunchSkipped: [String: Bool] = [:]
     private var jobLastCompletionScope: [String: ScheduledCompletionScope] = [:]
     private var jobTimedOut: Set<String> = []
     private var networkFingerprint: String?
@@ -567,6 +569,8 @@ private final class InfrastructureSupervisor {
     private func startTimer(for job: ScheduledJobConfig) {
         guard job.intervalSeconds >= 1 else {
             jobLastExit[job.id] = 78
+            jobLastLaunchSkipped.removeValue(forKey: job.id)
+            jobTimedOut.remove(job.id)
             return
         }
         let timer = DispatchSource.makeTimerSource(queue: stateQueue)
@@ -641,7 +645,10 @@ private final class InfrastructureSupervisor {
         guard slotCost <= availableSlots(replacing: job.id) else { return }
         guard let agent = Bundle.main.executableURL?.path, let command = resolvedCommand(job.command) else {
             pendingJobIDs.removeAll { $0 == job.id }
+            jobLastRun[job.id] = ISO8601DateFormatter().string(from: Date())
             jobLastExit[job.id] = 127
+            jobLastLaunchSkipped[job.id] = true
+            jobTimedOut.remove(job.id)
             jobLastCompletionScope.removeValue(forKey: job.id)
             writeStatus()
             return
@@ -693,7 +700,8 @@ private final class InfrastructureSupervisor {
                 self.activeJobConfigs.removeValue(forKey: job.id)
                 self.activeJobProcesses.removeValue(forKey: job.id)
                 self.jobLastRun[job.id] = ISO8601DateFormatter().string(from: Date())
-                self.jobLastExit[job.id] = result.status
+                self.jobLastExit[job.id] = result.definitelyNotLaunched ? nil : result.status
+                self.jobLastLaunchSkipped[job.id] = result.definitelyNotLaunched
                 self.jobLastCompletionScope.removeValue(forKey: job.id)
                 if self.jobOwnership[job.id]?.runID == run.runID {
                     var updated = self.jobOwnership
@@ -832,6 +840,7 @@ private final class InfrastructureSupervisor {
                       running: activeJobIDs.contains(item.id),
                       lastRunAt: jobLastRun[item.id], lastExitStatus: jobLastExit[item.id],
                       timedOut: jobTimedOut.contains(item.id),
+                      lastLaunchSkipped: jobLastLaunchSkipped[item.id],
                       runID: jobOwnership[item.id]?.runID,
                       terminationUncertain: jobOwnership[item.id] != nil && !activeJobIDs.contains(item.id),
                       terminationReason: activeJobIDs.contains(item.id) ? nil : jobOwnership[item.id].map {

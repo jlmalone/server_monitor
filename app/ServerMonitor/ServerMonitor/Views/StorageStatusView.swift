@@ -63,6 +63,8 @@ fileprivate struct CatalogMaintenanceReport: Decodable {
         let id: String
         let lastRunAt: String?
         let lastExitStatus: Int32?
+        let timedOut: Bool?
+        let lastLaunchSkipped: Bool?
         let running: Bool?
         let runID: UUID?
         let terminationUncertain: Bool?
@@ -153,9 +155,14 @@ fileprivate struct CatalogMaintenanceReport: Decodable {
                          detail: job.terminationReason ?? "The supervisor has no recorded completion for this run.",
                          reportedAt: reportTime, runID: job.runID))
         }
-        guard job.running == false, let status = job.lastExitStatus,
+        guard job.running == false,
               let date = job.lastRunAt.flatMap({ parser.date(from: $0) }),
               date <= reportTime else { return nil }
+        if job.lastLaunchSkipped == true, job.timedOut == true,
+           job.terminationUncertain == false, job.runID == nil {
+            return assessment(deferredAt: date)
+        }
+        guard let status = job.lastExitStatus else { return nil }
         if status == 77 {
             return assessment(issue: Issue(title: "Catalog maintenance reported a permission failure",
                         detail: "Check the scheduled worker’s access to the volume, catalog state and index.",

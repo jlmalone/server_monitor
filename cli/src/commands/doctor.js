@@ -102,7 +102,9 @@ function supervisor(path, now) {
       runID: job.runID ?? null,
       lastRunAt: job.lastRunAt ?? null,
       lastExitStatus: job.lastExitStatus ?? null,
-      deferredAt: value.configLoaded === true && job.running === false && job.lastExitStatus === 75 &&
+      lastLaunchSkipped: typeof job.lastLaunchSkipped === 'boolean' ? job.lastLaunchSkipped : null,
+      deferredAt: value.configLoaded === true && job.running === false &&
+        (job.lastExitStatus === 75 || (job.lastLaunchSkipped === true && job.timedOut === true)) &&
         job.terminationUncertain === false && job.runID == null &&
         typeof job.lastRunAt === 'string' && Date.parse(job.lastRunAt) <= Date.parse(value.timestamp)
         ? job.lastRunAt : null,

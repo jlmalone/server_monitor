@@ -30,4 +30,14 @@ case "${1:-}" in
     ;;
 esac
 
+# Keep the SessionStart hook in the originating HerdR pane.
+if [[ "${HERDR_ENV:-}" == 1 ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == --no-daemon ]]; then
+      exec "$REAL" "${DEFAULT[@]}" "$@"
+    fi
+  done
+  DEFAULT+=(--no-daemon)
+fi
+
 exec "$REAL" "${DEFAULT[@]}" "$@"

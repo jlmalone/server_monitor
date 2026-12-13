@@ -139,6 +139,12 @@ struct DarkmeshStatus: Codable, Equatable {
     /// Schema 3+ is fail-closed: a missing supervisor verdict is not healthy.
     var servicesHealthy: Bool { servicesOk == true }
 
+    var authoredAt: Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: timestamp) ?? ISO8601DateFormatter().date(from: timestamp)
+    }
+
     /// True only when the PF kill-switch is confirmed wired (anchor evaluated).
     /// nil when the status file predates the PF field (tolerate-or-warn).
     var pfKillSwitchWired: Bool? { vpnTransferClientBlocked.map { _ in true } }
@@ -150,6 +156,7 @@ struct DarkmeshStatus: Codable, Equatable {
               pf.operationSucceeded != false, pf.pfEnabled == true,
               pf.pfAnchor == "com.apple/vpn-guard", pf.pfAnchorEvaluated == true,
               let active = pf.pfKillActive, pf.pfKillRequested == active,
+              let authoredAt, PFState.isFresh(pf.checkedAt, now: authoredAt),
               PFState.isFresh(pf.checkedAt) else { return nil }
         return active
     }

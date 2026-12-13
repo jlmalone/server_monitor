@@ -83,7 +83,7 @@ final class DarkmeshStatusMonitor: ObservableObject {
                 schemaError = "Status schema 5 requires an enrolled machine ID"
                 return
             }
-            guard let authoredAt = Self.parseTimestamp(decoded.timestamp) else {
+            guard let authoredAt = decoded.authoredAt else {
                 status = nil
                 parseError = "invalid status timestamp: \(decoded.timestamp)"
                 return
@@ -109,12 +109,6 @@ final class DarkmeshStatusMonitor: ObservableObject {
         }
     }
 
-    private static func parseTimestamp(_ value: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        return ISO8601DateFormatter().date(from: value)
-    }
 }
 
 // MARK: - Protection integrity

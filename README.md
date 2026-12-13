@@ -58,8 +58,8 @@ xcodebuild -scheme ServerMonitor -configuration Release build
 cd ../..
 ./scripts/build_release.sh
 
-# Install CLI
-cd ../../cli
+# Install CLI from the repository root
+cd cli
 npm install
 npm link
 ```

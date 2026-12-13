@@ -135,6 +135,7 @@ function storage(path, now) {
       integer(drive.total) && integer(drive.free) && drive.total > 0 && drive.free <= drive.total);
     return [{
       name: machine.name, observedAt: new Date(observed).toISOString(),
+      machineID: typeof machine.machineID === 'string' && uuid.test(machine.machineID) ? machine.machineID : null,
       mountedFilesystems: drives.length,
       lowSpaceFilesystems: drives.filter(drive => drive.free / drive.total < 0.1).length,
       invalidEntries: machine.drives.length - drives.length,

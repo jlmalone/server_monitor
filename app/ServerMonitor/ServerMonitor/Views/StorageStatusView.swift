@@ -6,7 +6,14 @@ import Foundation
 import SwiftUI
 
 struct StorageConfiguration: Decodable, Sendable {
-    struct Host: Decodable, Sendable { let address: String; let ssh: String }
+    struct Host: Decodable, Sendable {
+        let address: String
+        let ssh: String
+        let machineID: UUID?
+        var observationID: String {
+            machineID.map { "machine:\($0.uuidString.lowercased())" } ?? "host:\(address)"
+        }
+    }
     struct Catalog: Decodable, Identifiable, Sendable {
         struct RootLabel: Decodable, Sendable { let machine: String; let drive: String }
         struct DeviceBinding: Decodable, Equatable, Sendable {
@@ -170,10 +177,11 @@ struct StorageDrive: Identifiable, Codable {
 
 struct StorageMachine: Identifiable, Codable {
     let id: String
-    let name: String
+    var name: String
     var state: String
     var drives: [StorageDrive] = []
     var observed: Date?
+    var machineID: UUID?
 }
 
 private struct StorageObservationCache: Codable {
@@ -253,9 +261,7 @@ final class StorageMonitor: ObservableObject {
 
     init() {
         if let cached = StorageObservationCache.restore() {
-            let hosts = Self.configuredHosts()
-            let targets = Dictionary(uniqueKeysWithValues: hosts.map { ("host:\($0.address)", $0.ssh) })
-            machines = cached.machines.filter { $0.id == "local" || targets[$0.id] == $0.name }
+            machines = Self.currentCachedMachines(cached.machines, hosts: Self.configuredHosts())
             nextPeerAddress = cached.nextPeerAddress
         }
         refreshLocal()
@@ -276,20 +282,19 @@ final class StorageMonitor: ObservableObject {
         busy = true
         message = "Reading mounted drives…"
         let configured = Self.configuredHosts()
-        let configuredTargets = Dictionary(uniqueKeysWithValues: configured.map { ("host:\($0.address)", $0.ssh) })
-        let cached = machines.filter { $0.id == "local" || configuredTargets[$0.id] == $0.name }
+        let cached = Self.currentCachedMachines(machines, hosts: configured)
         var rowsAtStart = cached
         let cachedIDs = Set(cached.map(\.id))
         rowsAtStart += configured.compactMap { host in
-            let id = "host:\(host.address)"
-            return cachedIDs.contains(id) ? nil : StorageMachine(id: id, name: host.ssh, state: "Never observed")
+            cachedIDs.contains(host.observationID) ? nil :
+                StorageMachine(id: host.observationID, name: host.ssh, state: "Never observed")
         }
         machines = rowsAtStart
         let hosts: [StorageConfiguration.Host]
         if !includePeers {
             hosts = []
         } else if let peerID {
-            hosts = configured.filter { "host:\($0.address)" == peerID }
+            hosts = configured.filter { $0.observationID == peerID }
         } else if let nextPeerAddress, let start = configured.firstIndex(where: { $0.address == nextPeerAddress }) {
             hosts = Array(configured[start...]) + Array(configured[..<start])
         } else {
@@ -317,13 +322,13 @@ final class StorageMonitor: ObservableObject {
                     break
                 }
                 let run = ProcessRunner.run(
-                    Self.ssh(host.ssh, command: "nice -n 19 df -Pk"),
+                    Self.ssh(host.ssh, command: Self.driveCommand(machineID: host.machineID)),
                     timeout: min(10, remaining - 4),
                     includeStandardError: false,
                     shouldCancel: { Task.isCancelled }
                 )
                 if Task.isCancelled { nextAddress = host.address; break }
-                Self.update(&rows, id: "host:\(host.address)", name: host.ssh, result: run)
+                Self.update(&rows, id: host.observationID, name: host.ssh, result: run, machineID: host.machineID)
                 await self?.publish(rows)
             }
             await self?.finishRefresh(
@@ -336,9 +341,42 @@ final class StorageMonitor: ObservableObject {
 
     private static func configuredHosts() -> [StorageConfiguration.Host] {
         var addresses = Set<String>()
+        var identities = Set<String>()
         return (StorageConfiguration.load().hosts ?? []).filter {
-            !$0.address.isEmpty && !$0.ssh.isEmpty && addresses.insert($0.address).inserted
+            !$0.address.isEmpty && !$0.ssh.isEmpty && addresses.insert($0.address).inserted &&
+                identities.insert($0.observationID).inserted
         }
+    }
+
+    private static func currentCachedMachines(_ rows: [StorageMachine], hosts: [StorageConfiguration.Host]) -> [StorageMachine] {
+        let byID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.observationID, $0) })
+        return rows.compactMap { row in
+            if row.id == "local" { return row }
+            guard let host = byID[row.id] else { return nil }
+            guard let machineID = host.machineID else { return row.name == host.ssh ? row : nil }
+            guard row.machineID == machineID else { return nil }
+            if row.name == host.ssh { return row }
+            var renamed = row
+            renamed.name = host.ssh
+            renamed.state = "Showing last reading"
+            return renamed
+        }
+    }
+
+    nonisolated private static func driveCommand(machineID: UUID?) -> String {
+        guard let machineID else { return "nice -n 19 df -Pk" }
+        let expected = machineID.uuidString.lowercased()
+        let script = """
+        identity=${DARKMESH_MACHINE_ID_FILE:-"$HOME/.config/darkmesh/machine-id"}
+        matches_id() {
+            [ -f "$identity" ] && [ ! -L "$identity" ] &&
+                [ "$(head -c 37 < "$identity")" = '\(expected)' ]
+        }
+        matches_id || exit 78
+        df -Pk || exit 1
+        matches_id || exit 78
+        """
+        return "nice -n 19 sh -c " + quote(script)
     }
     private func publish(_ rows: [StorageMachine]) {
         guard refreshTask?.isCancelled == false else { return }
@@ -362,16 +400,21 @@ final class StorageMonitor: ObservableObject {
         busy = false
     }
     nonisolated private static func update(
-        _ rows: inout [StorageMachine], id: String, name: String, result: ProcessRunResult
+        _ rows: inout [StorageMachine], id: String, name: String, result: ProcessRunResult, machineID: UUID? = nil
     ) {
         var row = rows.first { $0.id == id } ?? StorageMachine(id: id, name: name, state: "Unavailable")
         let drives = result.succeeded && result.outputComplete ? Self.drives(result.output) : []
         if drives.isEmpty {
-            row.state = row.observed == nil ? "Unavailable" : "Showing last reading"
+            if machineID != nil && result.status == 78 {
+                row.state = row.observed == nil ? "Machine identity unverified" : "Machine identity unverified · showing last reading"
+            } else {
+                row.state = row.observed == nil ? "Unavailable" : "Showing last reading"
+            }
         } else {
             row.state = "Storage read"
             row.drives = drives
             row.observed = Date()
+            row.machineID = machineID
         }
         if let index = rows.firstIndex(where: { $0.id == id }) {
             rows[index] = row
@@ -1150,6 +1193,7 @@ struct StorageStatusWindow: View {
         if monitor.machines.isEmpty { lines.append("No storage observations available") }
         for machine in monitor.machines {
             lines.append("\(machine.name) · \(machine.state)")
+            if let identity = machine.machineID { lines.append("  Machine ID \(identity.uuidString.lowercased())") }
             if let observed = machine.observed {
                 lines.append("  Observed \(formatter.string(from: observed))")
                 for drive in machine.drives {

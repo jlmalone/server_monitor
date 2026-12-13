@@ -443,7 +443,7 @@ at most 32 peers per refresh and a shared time budget. Each peer also has an
 individual refresh. The last successful readings and refresh position are
 cached under the private `StorageCache` directory in Server Monitor's
 Application Support folder. Cached readings show their original observation
-age and are reused only for the same configured target. APFS volumes can share
+age. Legacy readings are reused only for the same configured target. APFS volumes can share
 capacity; do not sum rows as independent physical disks.
 
 Optional private configuration: `~/.config/server-monitor/storage.json`, based on
@@ -451,13 +451,20 @@ Optional private configuration: `~/.config/server-monitor/storage.json`, based o
 addresses to existing SSH aliases for account/key routing. No credentials or
 private topology belong in tracked configuration.
 
+An optional host `machineID` binds its storage observations to the enrolled
+Darkmesh machine UUID. Explicit peer refreshes check the remote machine identity
+before and after reading capacity over existing trusted SSH. A missing or
+different identity leaves the last observation untouched. An already verified
+reading can follow an SSH alias or address change for the same enrolled UUID.
+Use the same UUID for the machine's Sietch origin where applicable.
+
 **Search Sietch** queries an existing source selected in the Catalog picker:
 
 - `offlineCatalog`: a local CHOAM offline index. To show the last scheduled
   permission failure, set `maintenanceJobID` to the catalog maintenance job's
   exact Infrastructure Agent ID. With a custom supervisor status file, also
-  set `maintenanceStatusPath` to its absolute local path. The view reads status
-  when opened, when changing catalogs, and on Refresh.
+  set `maintenanceStatusPath` to its absolute local path. The app checks
+  configured local supervisor reports while running and on Refresh.
   An optional `physicalDevices` array maps `origin` and `root` UUIDs to an
   operator-assigned `physicalDevice` UUID. Give all roots on the same physical
   drive the same device UUID, including roots with different mount paths or

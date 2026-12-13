@@ -158,7 +158,7 @@ fileprivate struct CatalogMaintenanceReport: Decodable {
               date <= reportTime else { return nil }
         if status == 77 {
             return assessment(issue: Issue(title: "Catalog maintenance reported a permission failure",
-                        detail: "Restore the scheduled scanner’s access to its volume and state directory.",
+                        detail: "Check the scheduled worker’s access to the volume, catalog state and index.",
                         reportedAt: date))
         }
         if status == 0 && job.terminationUncertain == false && job.runID == nil {
@@ -1433,7 +1433,7 @@ struct StorageStatusWindow: View {
     private func maintenanceDeferred(_ date: Date) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text("Catalog maintenance deferred").font(.callout.weight(.semibold))
-            Text("Progress was saved \(date, style: .relative) ago. Search uses the last published catalog.")
+            Text("Last deferred \(date, style: .relative) ago. Search uses the last published catalog when available.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -1532,7 +1532,7 @@ struct StorageStatusWindow: View {
             lines += [issue.title, issue.detail, "Reported at \(formatter.string(from: issue.reportedAt))"]
             if let runID = issue.runID { lines.append("Run ID \(runID.uuidString)") }
         } else if let date = selectedMaintenance?.deferredAt {
-            lines.append("Catalog maintenance deferred at \(formatter.string(from: date)). Published catalog retained.")
+            lines.append("Catalog maintenance deferred at \(formatter.string(from: date)). Search uses the last published catalog when available.")
         } else {
             lines.append("No maintenance issue available for the selected catalog")
         }
@@ -1754,7 +1754,7 @@ struct StorageStatusWindow: View {
                         if let runID = issue.runID {
                             Text("Run ID \(runID.uuidString)").font(.caption.monospaced()).textSelection(.enabled)
                         }
-                        Text("Search still uses the published catalog.").font(.caption)
+                        Text("Search uses the last published catalog when available.").font(.caption)
                     }
                     .foregroundStyle(.secondary)
                 } else if let date = selectedMaintenance?.deferredAt {

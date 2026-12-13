@@ -3,6 +3,7 @@
   "pollSeconds": 30,
   "profilesCommand": ["/opt/homebrew/bin/darkmesh", "posture", "profiles", "--json"],
   "statusCommand": ["/opt/homebrew/bin/darkmesh", "posture", "show", "--json"],
+  "historyCommand": ["/opt/homebrew/bin/darkmesh", "posture", "history", "--json"],
   "topologyCommand": ["/opt/homebrew/bin/darkmesh", "posture", "topology", "--json"],
   "probeCommand": ["/opt/homebrew/bin/darkmesh", "posture", "probe", "--json"],
   "activeProbeTimeoutSeconds": 120,

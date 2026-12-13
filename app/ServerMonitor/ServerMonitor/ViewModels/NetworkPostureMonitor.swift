@@ -23,9 +23,13 @@ final class NetworkPostureMonitor: ObservableObject {
     @Published private(set) var logOutput: [String: NetworkOutput] = [:]
     @Published private(set) var refreshInProgress = false
     @Published private(set) var lastActiveProbeAt: Date?
+    @Published private(set) var postureHistory: PostureHistory?
+    @Published private(set) var historyError: String?
+    @Published private(set) var historyLoading = false
     private var config: NetworkPostureConfig?
     private var timer: Timer?
     private var activeProbePeers: [NetworkPeer] = []
+    private var historyRequest: UUID?
 
     init() {}
     deinit { timer?.invalidate() }
@@ -34,12 +38,17 @@ final class NetworkPostureMonitor: ObservableObject {
     var choices: [NetworkPostureChoice] { profiles.isEmpty ? (config?.postures ?? []) : profiles }
     var diagnostics: [NetworkCommandConfig] { config?.diagnostics ?? [] }
     var configuredProbes: [NetworkProbeConfig] { config?.probes ?? [] }
+    var historyConfigured: Bool { config?.historyCommand?.isEmpty == false }
 
     func start() { loadConfiguration() }
-    func stop() { timer?.invalidate(); timer = nil; runningActionID = nil }
+    func stop() { timer?.invalidate(); timer = nil; runningActionID = nil; historyRequest = nil; historyLoading = false }
 
     func loadConfiguration() {
         timer?.invalidate(); timer = nil; snapshot = nil; probes = []; activeProbePeers = []; lastActiveProbeAt = nil; staleReason = nil
+        historyRequest = nil
+        historyLoading = false
+        postureHistory = nil
+        historyError = nil
         let path = (NSHomeDirectory() as NSString).appendingPathComponent(".config/server-monitor/network.json")
         guard FileManager.default.fileExists(atPath: path) else { configured = false; configurationError = nil; config = nil; return }
         do {
@@ -49,6 +58,24 @@ final class NetworkPostureMonitor: ObservableObject {
             let interval = max(10, decoded.pollSeconds ?? 30)
             timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in Task { @MainActor [weak self] in self?.refresh() } }
         } catch { configured = true; configurationError = "Invalid network.json: \(error.localizedDescription)"; config = nil }
+    }
+
+    func refreshHistory() {
+        guard let command = config?.historyCommand, !command.isEmpty, !historyLoading else { return }
+        let request = UUID()
+        historyRequest = request
+        historyLoading = true
+        historyError = nil
+        Task.detached { [weak self] in
+            let result = ProcessRunner.run(command, timeout: 5, includeStandardError: false, maxOutputBytes: 262_144)
+            let history = result.succeeded ? PostureHistory.decode(result.data) : nil
+            await MainActor.run { [weak self] in
+                guard let self, self.historyRequest == request else { return }
+                self.historyLoading = false
+                self.postureHistory = history
+                self.historyError = history == nil ? "Posture history could not be read" : nil
+            }
+        }
     }
 
     func refresh() {

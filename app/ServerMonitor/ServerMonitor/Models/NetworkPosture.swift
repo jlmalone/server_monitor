@@ -7,6 +7,7 @@ struct NetworkPostureConfig: Decodable, Equatable {
     var profilesCommand: [String]?
     var statusCommand: [String]?
     var topologyCommand: [String]?
+    var historyCommand: [String]?
     var probeCommand: [String]?
     var activeProbeTimeoutSeconds: Double?
     var applyCommand: [String]?
@@ -17,11 +18,44 @@ struct NetworkPostureConfig: Decodable, Equatable {
     var postures: [NetworkPostureChoice]?
     var isValid: Bool {
         schema == 1 && ((statusFile?.isEmpty == false) || !(statusCommand ?? []).isEmpty)
-            && [profilesCommand, statusCommand, topologyCommand, probeCommand, applyCommand].allSatisfy { ($0 ?? []).allSatisfy { !$0.isEmpty } }
+            && [profilesCommand, statusCommand, topologyCommand, historyCommand, probeCommand, applyCommand].allSatisfy { ($0 ?? []).allSatisfy { !$0.isEmpty } }
             && (applyCommand == nil || applyCommand?.contains(where: { $0.contains("{profile}") }) == true)
             && (activeProbeTimeoutSeconds ?? 1) > 0
             && (probes ?? []).allSatisfy(\.isValid) && (diagnostics ?? []).allSatisfy(\.isValid)
             && (postures ?? []).allSatisfy(\.isValid) && (logSources ?? []).allSatisfy(\.isValid)
+    }
+}
+
+struct PostureHistory: Decodable {
+    struct Decision: Decodable, Identifiable {
+        struct Action: Decodable {
+            let step: String
+            let ok: Bool
+            let elapsedMs: Int?
+        }
+
+        let decisionId: String?
+        let profile: String
+        let state: String
+        let targetGeneration: Int?
+        let startedAt: String
+        let elapsedMs: Int?
+        let reason: String?
+        let actions: [Action]?
+        var id: String { decisionId ?? "\(startedAt)/\(profile)" }
+    }
+
+    let schema: Int
+    let kind: String
+    let historyAvailable: Bool
+    let transitions: [Decision]
+
+    static func decode(_ data: Data) -> Self? {
+        guard let value = try? JSONDecoder().decode(Self.self, from: data),
+              value.schema == 1, value.kind == "darkmesh-posture-history",
+              value.transitions.count <= 64,
+              Set(value.transitions.map(\.id)).count == value.transitions.count else { return nil }
+        return value
     }
 }
 struct NetworkProbeConfig: Codable, Equatable, Identifiable { let id: String; let label: String; let command: [String]; var required: Bool?; var timeoutSeconds: Double?; var isRequired: Bool { required ?? true }; var isValid: Bool { !id.isEmpty && !label.isEmpty && !command.isEmpty && (timeoutSeconds ?? 1) > 0 } }

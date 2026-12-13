@@ -5,6 +5,7 @@ struct NetworkStatusWindow: View {
     @State private var pendingPosture: NetworkPostureChoice?
     @State private var confirmingPosture = false
     @State private var selectedProfileID = ""
+    @State private var historyExpanded = false
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack { Label("Network Status", systemImage: "point.3.connected.trianglepath.dotted").font(.headline); badge(monitor.posture, blocked: monitor.staleReason == nil && monitor.snapshot?.assessment?.state == "blocked"); Spacer(); if let date = monitor.lastUpdated { Text("Updated \(date, style: .relative) ago").font(.caption).foregroundStyle(.secondary) }; Button { monitor.refresh() } label: { Image(systemName: "arrow.clockwise") } }.padding(12)
@@ -16,7 +17,7 @@ struct NetworkStatusWindow: View {
         .frame(minWidth: 680, minHeight: 520)
         .confirmationDialog("Apply network posture?", isPresented: $confirmingPosture, titleVisibility: .visible) { Button("Apply \(pendingPosture?.label ?? "posture")", role: .destructive) { if let choice = pendingPosture { monitor.setPosture(choice) }; pendingPosture = nil }; Button("Cancel", role: .cancel) { pendingPosture = nil } } message: { Text(pendingPosture?.confirmationText ?? "This runs the configured direct command. It may change network connectivity.") }
     }
-    private var content: some View { ScrollView { VStack(alignment: .leading, spacing: 14) { picker; posture; topology; peers; healthProbes; diagnostics; if let result = monitor.actionResult { Text(result).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) } }.padding(14) } }
+    private var content: some View { ScrollView { VStack(alignment: .leading, spacing: 14) { picker; posture; recoveryHistory; topology; peers; healthProbes; diagnostics; if let result = monitor.actionResult { Text(result).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) } }.padding(14) } }
     @ViewBuilder private var picker: some View {
         if !monitor.choices.isEmpty {
             GroupBox("Desired posture") {
@@ -56,6 +57,49 @@ struct NetworkStatusWindow: View {
                     }
                 }
                 .padding(.top, 2)
+            }
+        }
+    }
+    @ViewBuilder private var recoveryHistory: some View {
+        if monitor.historyConfigured {
+            DisclosureGroup("Posture history", isExpanded: $historyExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Button("Refresh history") { monitor.refreshHistory() }.disabled(monitor.historyLoading)
+                        if monitor.historyLoading { ProgressView().controlSize(.small) }
+                    }
+                    if let error = monitor.historyError {
+                        Text(error).foregroundStyle(.secondary)
+                    }
+                    if let history = monitor.postureHistory {
+                        if !history.historyAvailable {
+                            Text("Saved history is unavailable. Any current decision is shown below.")
+                                .foregroundStyle(.secondary)
+                        } else if history.transitions.isEmpty {
+                            Text("No posture decisions recorded").foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(history.transitions.reversed())) { decision in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(decision.profile) · \(decision.state)").fontWeight(.medium)
+                                Text(decision.startedAt).foregroundStyle(.secondary)
+                                if let generation = decision.targetGeneration { Text("Target policy generation \(generation)") }
+                                if let reason = decision.reason { Text(reason) }
+                                if let duration = decision.elapsedMs { Text("Elapsed \(duration) ms") }
+                                ForEach(Array((decision.actions ?? []).enumerated()), id: \.offset) { _, action in
+                                    let outcome = action.ok ? "succeeded" : "failed"
+                                    let timing = action.elapsedMs.map { " · \($0) ms" } ?? ""
+                                    Text("\(action.step) · \(outcome)\(timing)")
+                                }
+                            }
+                            .textSelection(.enabled)
+                        }
+                    }
+                }
+                .font(.caption)
+                .padding(.vertical, 4)
+            }
+            .onChange(of: historyExpanded) { expanded in
+                if expanded && monitor.postureHistory == nil { monitor.refreshHistory() }
             }
         }
     }

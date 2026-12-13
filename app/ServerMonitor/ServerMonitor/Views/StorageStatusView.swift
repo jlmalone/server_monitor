@@ -57,7 +57,7 @@ final class StorageMonitor: ObservableObject {
     @Published var busy = false
     @Published var message = ""
     private var timer: AnyCancellable?
-    private var generation = UUID()
+    private var refreshTask: Task<Void, Never>?
 
     init() {
         refreshLocal()
@@ -67,56 +67,92 @@ final class StorageMonitor: ObservableObject {
         let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
         localFree = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
     }
-    func stop() { generation = UUID(); message = "Refresh stopped. Readings retain their observation time." }
-    func refresh() {
+    func stop() {
+        guard busy else { return }
+        refreshTask?.cancel()
+        message = "Refresh stopped. Readings retain their observation time."
+    }
+    func refresh(includePeers: Bool = true, peerID: String? = nil) {
         guard !busy else { return }
         refreshLocal()
         busy = true
         message = "Reading mounted drives…"
-        let token = UUID()
-        generation = token
         let config = StorageConfiguration.load()
-        Task.detached { [weak self] in
-            let local = ProcessRunner.run(["/bin/df", "-Pk"], timeout: 5)
-            var rows = [StorageMachine(id: "local", name: Host.current().localizedName ?? "This Mac", state: local.succeeded ? "This Mac" : "Unavailable", drives: Self.drives(local.output), observed: local.succeeded ? Date() : nil)]
-            let discovery = ProcessRunner.run(["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "status", "--json"], timeout: 8)
-            let json = (try? JSONSerialization.jsonObject(with: discovery.data)) as? [String: Any]
-            let peers = (json?["Peer"] as? [String: [String: Any]] ?? [:]).sorted { $0.key < $1.key }
-            for (index, pair) in peers.enumerated() {
-                guard await self?.isCurrent(token) == true else {
-                    await MainActor.run { self?.busy = false }
-                    return
-                }
-                let peer = pair.value
-                let address = (peer["TailscaleIPs"] as? [String])?.first ?? ""
-                let name = peer["HostName"] as? String ?? address
-                let online = peer["Online"] as? Bool == true
-                let os = peer["OS"] as? String ?? ""
-                var row = StorageMachine(id: pair.key, name: name, state: online ? "Storage access unavailable" : "Offline")
-                if online && index < 32 && ["macOS", "linux", "freebsd"].contains(os) && !address.isEmpty {
-                    let target = config.hosts?.first { $0.address == address }?.ssh ?? address
-                    let run = ProcessRunner.run(Self.ssh(target, command: "nice -n 19 df -Pk"), timeout: 10, includeStandardError: false)
-                    row.drives = run.succeeded ? Self.drives(run.output) : []
-                    row.state = row.drives.isEmpty ? "Storage unavailable (SSH access or drive query failed)" : "Online"
-                    row.observed = row.drives.isEmpty ? nil : Date()
-                } else if online { row.state = index >= 32 ? "Not probed (32-peer refresh budget)" : "Storage access unsupported" }
-                rows.append(row)
-                let snapshot = rows
-                await MainActor.run { [weak self] in
-                    guard self?.generation == token else { return }
-                    self?.machines = snapshot
-                }
+        let hosts = includePeers ? (config.hosts ?? []).filter { host in
+            peerID == nil || peerID == "host:\(host.address)"
+        } : []
+        let cached = machines
+        refreshTask = Task.detached { [weak self] in
+            let deadline = ProcessInfo.processInfo.systemUptime + 20
+            var rows = cached
+            if peerID == nil {
+                let local = ProcessRunner.run(["/bin/df", "-Pk"], timeout: 5, shouldCancel: { Task.isCancelled })
+                let localName = Host.current().localizedName ?? "This Mac"
+                Self.update(&rows, id: "local", name: localName, result: local)
+                if !Task.isCancelled { await self?.publish(rows) }
             }
-            let snapshot = rows
-            await MainActor.run { [weak self] in
-                guard self?.generation == token else { self?.busy = false; return }
-                self?.machines = snapshot
-                self?.message = discovery.succeeded ? "Mounted filesystems only. Shared APFS capacity is not additive. Offline machines have no current reading." : "Network discovery unavailable. Showing this Mac only."
-                self?.busy = false
+
+            var visited = Set<String>()
+            var budgetReached = false
+            for host in hosts {
+                if Task.isCancelled { break }
+                guard !host.address.isEmpty, !host.ssh.isEmpty, visited.insert(host.address).inserted else { continue }
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard visited.count <= 32, remaining > 4 else {
+                    budgetReached = true
+                    break
+                }
+                let run = ProcessRunner.run(
+                    Self.ssh(host.ssh, command: "nice -n 19 df -Pk"),
+                    timeout: min(10, remaining - 4),
+                    includeStandardError: false,
+                    shouldCancel: { Task.isCancelled }
+                )
+                if Task.isCancelled { break }
+                Self.update(&rows, id: "host:\(host.address)", name: host.ssh, result: run)
+                await self?.publish(rows)
             }
+            await self?.finishRefresh(
+                cancelled: Task.isCancelled, budgetReached: budgetReached,
+                peerUnavailable: peerID != nil && hosts.isEmpty
+            )
         }
     }
-    private func isCurrent(_ token: UUID) -> Bool { generation == token }
+    private func publish(_ rows: [StorageMachine]) {
+        guard refreshTask?.isCancelled == false else { return }
+        machines = rows
+    }
+    private func finishRefresh(cancelled: Bool, budgetReached: Bool, peerUnavailable: Bool) {
+        if !cancelled {
+            if peerUnavailable {
+                message = "This machine is no longer configured for storage refresh."
+            } else if budgetReached {
+                message = "Refresh budget reached. Other readings retain their observation time."
+            } else {
+                message = "Mounted filesystems only. Shared APFS capacity is not additive."
+            }
+        }
+        refreshTask = nil
+        busy = false
+    }
+    nonisolated private static func update(
+        _ rows: inout [StorageMachine], id: String, name: String, result: ProcessRunResult
+    ) {
+        var row = rows.first { $0.id == id } ?? StorageMachine(id: id, name: name, state: "Unavailable")
+        let drives = result.succeeded ? Self.drives(result.output) : []
+        if drives.isEmpty {
+            row.state = row.observed == nil ? "Unavailable" : "Showing last reading"
+        } else {
+            row.state = id == "local" ? "This Mac" : "Online"
+            row.drives = drives
+            row.observed = Date()
+        }
+        if let index = rows.firstIndex(where: { $0.id == id }) {
+            rows[index] = row
+        } else {
+            rows.append(row)
+        }
+    }
     nonisolated static func ssh(_ target: String, command: String) -> [String] {
         ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=1", "--", target, command]
     }
@@ -332,11 +368,12 @@ struct StorageStatusWindow: View {
                 Button("Drives") { showSearch = false }
                 Button("Search Sietch") { showSearch = true }
                 Button("Refresh") { monitor.refresh() }.disabled(monitor.busy)
+                if monitor.busy { Button("Stop") { monitor.stop() } }
             }
             if showSearch { catalog } else { drives }
         }
         .padding(20).frame(minWidth: 720, minHeight: 480)
-        .onAppear { monitor.refresh() }
+        .onAppear { monitor.refresh(includePeers: false) }
         .onDisappear { monitor.stop(); search.invalidate() }
     }
     private var drives: some View {
@@ -364,6 +401,11 @@ struct StorageStatusWindow: View {
                         Spacer()
                         Text(machine.state).font(.caption).foregroundStyle(.secondary)
                         if let observed = machine.observed { Text(observed, style: .time).font(.caption2).foregroundStyle(.secondary) }
+                        if machine.id.hasPrefix("host:") {
+                            Button("Refresh") { monitor.refresh(peerID: machine.id) }
+                                .buttonStyle(.borderless)
+                                .disabled(monitor.busy)
+                        }
                     }
                 }
             }

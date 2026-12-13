@@ -86,7 +86,8 @@ enum ProcessRunner {
         includeStandardError: Bool = true,
         maxOutputBytes: Int = 1_048_576,
         currentDirectory: URL? = nil,
-        processStarted: ((Process) -> Void)? = nil
+        processStarted: ((Process) -> Void)? = nil,
+        shouldCancel: (() -> Bool)? = nil
     ) -> ProcessRunResult {
         guard let command = argv.first, !command.isEmpty else {
             return failure("empty command")
@@ -123,6 +124,10 @@ enum ProcessRunner {
         process.terminationHandler = { _ in terminated.signal() }
 
         do {
+            if shouldCancel?() == true {
+                try? outputHandle.close()
+                return failure("cancelled")
+            }
             try process.run()
             processStarted?(process)
         } catch {
@@ -131,7 +136,14 @@ enum ProcessRunner {
         }
 
         let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
-        var timedOut = terminated.wait(timeout: deadline) == .timedOut
+        var timedOut: Bool
+        if let shouldCancel {
+            repeat {
+                timedOut = terminated.wait(timeout: min(deadline, .now() + .milliseconds(100))) == .timedOut
+            } while timedOut && DispatchTime.now() < deadline && !shouldCancel()
+        } else {
+            timedOut = terminated.wait(timeout: deadline) == .timedOut
+        }
         if timedOut {
             process.terminate()
             if terminated.wait(timeout: .now() + .seconds(2)) == .timedOut {

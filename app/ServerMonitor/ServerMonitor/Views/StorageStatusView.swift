@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -185,19 +186,20 @@ struct CatalogPage: Encodable {
     var cursor: Int64
     var more: Bool
     var note: String
+    var revisionToken: String? = nil
 }
 
 enum OfflineCatalogCLI {
     static func run(_ arguments: [String]) -> Int32 {
-        let usage = "Usage: ServerMonitor search-offline <name-or-path> [cursor]"
+        let usage = "Usage: ServerMonitor search-offline <name-or-path> [cursor [revision-token]]"
         if arguments == ["--help"] {
             print(usage)
             return 0
         }
-        guard (1...2).contains(arguments.count),
+        guard (1...3).contains(arguments.count),
               let query = arguments.first?.trimmingCharacters(in: .whitespacesAndNewlines),
               !query.isEmpty, query.utf8.count <= 512, !query.contains("\0"),
-              let cursor = arguments.count == 2 ? Int64(arguments[1]) : 0,
+              let cursor = arguments.count >= 2 ? Int64(arguments[1]) : 0,
               cursor >= 0 else {
             return failure(usage, code: 2)
         }
@@ -206,7 +208,8 @@ enum OfflineCatalogCLI {
             return failure("Configure one offline catalog in storage.json.", code: 1)
         }
         do {
-            let page = try CatalogReader.read(source, query: query, mode: "Name / path", cursor: cursor)
+            let page = try CatalogReader.read(source, query: query, mode: "Name / path", cursor: cursor,
+                                              expectedRevision: arguments.count == 3 ? arguments[2] : nil)
             let data = try JSONEncoder().encode(page)
             FileHandle.standardOutput.write(data)
             FileHandle.standardOutput.write(Data([10]))
@@ -224,8 +227,14 @@ enum OfflineCatalogCLI {
 
 /// Read-only adapters: existing FTS index, Sietch location registry, or streamed local TSV.
 enum CatalogReader {
+    private struct OfflinePage: Decodable {
+        let revision: String
+        let hits: String
+    }
+
     private static let queryLock = NSLock()
-    static func read(_ source: StorageConfiguration.Catalog, query: String, mode: String, cursor: Int64) throws -> CatalogPage {
+    static func read(_ source: StorageConfiguration.Catalog, query: String, mode: String, cursor: Int64,
+                     expectedRevision: String? = nil) throws -> CatalogPage {
         guard queryLock.try() else { throw failure("A previous query is finishing. Try again shortly.") }
         defer { queryLock.unlock() }
         if source.kind == "flatFile" { return try flat(source, query: query, cursor: cursor) }
@@ -247,10 +256,20 @@ enum CatalogReader {
             let drive = label({ $0.drive }, fallback: "l.root")
             func offlineStatement(_ filter: String) -> String {
                 """
+                WITH page AS (
                 SELECT l.rowid AS id, substr(l.path,1,4096) AS path, \(machine) AS machine, \(drive) AS drive,
                        l.size, l.sha256 AS cid, r.observed_at AS date, l.verified_at AS verifiedAt, r.exchanged_at AS exchangedAt
                 FROM offline_locations l JOIN offline_roots r ON r.origin=l.origin AND r.root=l.root
-                WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(filter) ORDER BY l.rowid LIMIT 51;
+                WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(filter) ORDER BY l.rowid LIMIT 51
+                )
+                SELECT json_array(
+                    (SELECT schema_version FROM pragma_schema_version),
+                    (SELECT json_group_array(json_array(origin,root,revision,digest,withdrawn))
+                     FROM (SELECT origin,root,revision,digest,withdrawn FROM offline_roots ORDER BY origin,root))
+                ) AS revision,
+                (SELECT json_group_array(json_object('id',id,'path',path,'machine',machine,'drive',drive,
+                    'size',size,'cid',cid,'date',date,'verifiedAt',verifiedAt,'exchangedAt',exchangedAt))
+                 FROM (SELECT * FROM page ORDER BY id)) AS hits;
                 """
             }
             statement = offlineStatement(predicate)
@@ -293,12 +312,29 @@ enum CatalogReader {
             }
         }
         guard run.succeeded else { throw failure(run.failureSummary() ?? "Query failed") }
-        let hits = run.data.isEmpty || run.output.isEmpty ? [] : try JSONDecoder().decode([CatalogHit].self, from: run.data)
+        let decoder = JSONDecoder()
+        let hits: [CatalogHit]
+        var revisionToken: String?
+        if source.kind == "offlineCatalog" {
+            guard let result = try decoder.decode([OfflinePage].self, from: run.data).first else {
+                throw failure("Catalog revision was unavailable.")
+            }
+            let identity = try JSONEncoder().encode([source.path, query, mode, result.revision])
+            let token = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+            if let expectedRevision, expectedRevision != token {
+                throw failure("The catalog changed. Start the search again.")
+            }
+            revisionToken = token
+            hits = try decoder.decode([CatalogHit].self, from: Data(result.hits.utf8))
+        } else {
+            hits = run.data.isEmpty || run.output.isEmpty ? [] : try decoder.decode([CatalogHit].self, from: run.data)
+        }
         let page = Array(hits.prefix(50))
         let note = source.kind == "offlineCatalog"
             ? "Local observations. Copy availability is unknown until checked."
             : "Catalog observations, not proof that files are currently present. Scan dates appear on each result."
-        return CatalogPage(hits: page, cursor: page.last?.id ?? cursor, more: hits.count > 50, note: note)
+        return CatalogPage(hits: page, cursor: page.last?.id ?? cursor, more: hits.count > 50, note: note,
+                           revisionToken: revisionToken)
     }
     static func failure(_ message: String) -> NSError { NSError(domain: "Storage", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     static func flat(_ source: StorageConfiguration.Catalog, query: String, cursor: Int64) throws -> CatalogPage {
@@ -351,30 +387,40 @@ final class CatalogSearchModel: ObservableObject {
     @Published var note = "Search the existing index. No catalog rebuild or file scan runs automatically."
     @Published var more = false
     private var cursor: Int64 = 0
+    private var revisionToken: String?
     private var generation = UUID()
     private var activeQuery = ""
     private var activeMode = ""
     private var activeSource = ""
 
     init() { selected = sources.first?.id ?? "" }
-    func invalidate() { generation = UUID(); busy = false; hits = []; more = false; cursor = 0 }
+    func invalidate() { generation = UUID(); busy = false; hits = []; more = false; cursor = 0; revisionToken = nil }
     func search(next: Bool = false) {
         guard !busy, let source = sources.first(where: { $0.id == selected }) else { return }
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 512, !text.contains("\0") else { note = "Enter 1 to 512 bytes of search text."; return }
         let continuing = next && activeQuery == text && activeSource == selected && activeMode == mode
         let start = continuing ? cursor : 0
+        let expectedRevision = continuing ? revisionToken : nil
         activeQuery = text; activeSource = selected; activeMode = mode
         busy = true; hits = []; more = false
         let token = UUID(); generation = token
         let searchMode = mode
         Task.detached { [weak self] in
-            let result = Result { try CatalogReader.read(source, query: text, mode: searchMode, cursor: start) }
+            let result = Result {
+                try CatalogReader.read(source, query: text, mode: searchMode, cursor: start,
+                                       expectedRevision: expectedRevision)
+            }
             await MainActor.run { [weak self] in
                 guard let self, self.generation == token else { return }
                 self.busy = false
                 switch result {
-                case .success(let page): self.hits = page.hits; self.cursor = page.cursor; self.more = page.more; self.note = "\(page.hits.count) results on this page. \(page.note)"
+                case .success(let page):
+                    self.hits = page.hits
+                    self.cursor = page.cursor
+                    self.revisionToken = page.revisionToken
+                    self.more = page.more
+                    self.note = "\(page.hits.count) results on this page. \(page.note)"
                 case .failure(let error): self.note = "Search unavailable: \(error.localizedDescription)"
                 }
             }

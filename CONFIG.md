@@ -296,6 +296,13 @@ updates are atomic and preserve entries owned by other ecosystem components. An
 explicit operator `SIGUSR2` request recycles persistent children without
 interrupting scheduled work; polling code never sends it.
 
+Scheduled jobs record a run ID before launch. A timeout, signal termination,
+or supervisor interruption can leave ownership unresolved. Status publishes
+`runID` and `terminationUncertain` and admission remains paused for that job.
+After verifying the previous work and its descendants have stopped, set
+`acknowledgeUncertainRun` on the same job to the exact run ID shown in status.
+That acknowledgment permits a new run with its own ID.
+
 ## Versions config
 
 Surface the version and build of the app itself plus the tools it monitors, in a

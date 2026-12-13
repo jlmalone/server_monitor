@@ -5,6 +5,7 @@ struct ProcessRunResult {
     let status: Int32
     let data: Data
     let timedOut: Bool
+    var terminatedBySignal = false
 
     var succeeded: Bool { !timedOut && status == 0 }
 
@@ -166,7 +167,10 @@ enum ProcessRunner {
             timedOut = true
             return ProcessRunResult(status: -1, data: data, timedOut: true)
         }
-        return ProcessRunResult(status: process.terminationStatus, data: data, timedOut: timedOut)
+        return ProcessRunResult(
+            status: process.terminationStatus, data: data, timedOut: timedOut,
+            terminatedBySignal: process.terminationReason == .uncaughtSignal
+        )
     }
 
     private static func resolve(_ command: String, path: String) -> String? {

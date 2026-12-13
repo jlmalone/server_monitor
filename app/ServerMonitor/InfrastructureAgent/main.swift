@@ -16,6 +16,7 @@ private struct ScheduledJobConfig: Decodable, Equatable {
     let intervalSeconds: Double
     let timeoutSeconds: Double?
     let runAtStart: Bool?
+    let acknowledgeUncertainRun: UUID?
 }
 
 private struct AgentConfig: Decodable {
@@ -43,6 +44,14 @@ private struct JobStatus: Encodable {
     let lastRunAt: String?
     let lastExitStatus: Int32?
     let timedOut: Bool
+    let runID: UUID?
+    let terminationUncertain: Bool
+    let admissionError: String?
+}
+
+private struct JobOwnership: Codable {
+    let runID: UUID
+    let startedAt: String
 }
 
 private struct AgentStatus: Encodable {
@@ -87,6 +96,9 @@ private final class InfrastructureSupervisor {
     private let configURL: URL
     private let logDirectory: URL
     private let defaultStatusURL: URL
+    private var ownershipLock: Int32 = -1
+    private var jobOwnership: [String: JobOwnership] = [:]
+    private var ownershipError: String?
 
     private var config: AgentConfig?
     private var configError: String?
@@ -137,10 +149,55 @@ private final class InfrastructureSupervisor {
     func start() {
         stateQueue.async {
             try? FileManager.default.createDirectory(at: self.logDirectory, withIntermediateDirectories: true)
+            self.loadJobOwnership()
             self.reloadConfiguration(force: true)
             self.startNetworkMonitor()
             self.startMaintenanceTimer()
             self.writeStatus()
+        }
+    }
+
+    private var ownershipURL: URL {
+        configURL.deletingLastPathComponent().appendingPathComponent("scheduled-job-ownership.json")
+    }
+
+    private func loadJobOwnership() {
+        let directory = ownershipURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let lockPath = directory.appendingPathComponent("scheduled-job-ownership.lock").path
+            let handle = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
+            guard handle >= 0 else {
+                ownershipError = "Scheduled job ownership lock unavailable"
+                return
+            }
+            guard flock(handle, LOCK_EX | LOCK_NB) == 0 else {
+                Darwin.close(handle)
+                ownershipError = "Another supervisor holds scheduled job ownership"
+                return
+            }
+            ownershipLock = handle
+            do {
+                jobOwnership = try decoder.decode([String: JobOwnership].self, from: Data(contentsOf: ownershipURL))
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                jobOwnership = [:]
+            }
+        } catch {
+            ownershipError = "Scheduled job ownership history could not be read"
+        }
+        if let ownershipError { log(ownershipError) }
+    }
+
+    private func persistJobOwnership(_ updated: [String: JobOwnership]) -> Bool {
+        guard ownershipLock >= 0, ownershipError == nil else { return false }
+        do {
+            try encoder.encode(updated).write(to: ownershipURL, options: .atomic)
+            jobOwnership = updated
+            return true
+        } catch {
+            ownershipError = "Scheduled job ownership history could not be written"
+            log(ownershipError ?? "Scheduled job admission unavailable")
+            return false
         }
     }
 
@@ -396,10 +453,16 @@ private final class InfrastructureSupervisor {
 
     private func run(_ job: ScheduledJobConfig) {
         guard !shuttingDown, config?.scheduledJobs.contains(job) == true else { return }
+        guard ownershipError == nil else { return }
         guard !activeJobIDs.contains(job.id) else {
             log("job \(job.id) skipped because its previous run is still active")
             return
         }
+        if let previous = jobOwnership[job.id], job.acknowledgeUncertainRun != previous.runID { return }
+        var admitted = jobOwnership
+        let run = JobOwnership(runID: UUID(), startedAt: ISO8601DateFormatter().string(from: Date()))
+        admitted[job.id] = run
+        guard persistJobOwnership(admitted) else { writeStatus(); return }
         activeJobIDs.insert(job.id)
         activeJobConfigs[job.id] = job
         writeStatus()
@@ -424,6 +487,12 @@ private final class InfrastructureSupervisor {
                 self.activeJobProcesses.removeValue(forKey: job.id)
                 self.jobLastRun[job.id] = ISO8601DateFormatter().string(from: Date())
                 self.jobLastExit[job.id] = result.status
+                if !result.timedOut && !result.terminatedBySignal && !self.shuttingDown && result.status >= 0 &&
+                    self.jobOwnership[job.id]?.runID == run.runID {
+                    var cleared = self.jobOwnership
+                    cleared.removeValue(forKey: job.id)
+                    _ = self.persistJobOwnership(cleared)
+                }
                 if result.timedOut { self.jobTimedOut.insert(job.id) } else { self.jobTimedOut.remove(job.id) }
                 self.log("job \(job.id) exited \(result.status)\(result.timedOut ? " (timeout)" : "")")
                 self.writeStatus()
@@ -533,7 +602,10 @@ private final class InfrastructureSupervisor {
             JobStatus(id: item.id, intervalSeconds: item.intervalSeconds,
                       running: activeJobIDs.contains(item.id),
                       lastRunAt: jobLastRun[item.id], lastExitStatus: jobLastExit[item.id],
-                      timedOut: jobTimedOut.contains(item.id))
+                      timedOut: jobTimedOut.contains(item.id),
+                      runID: jobOwnership[item.id]?.runID,
+                      terminationUncertain: jobOwnership[item.id] != nil && !activeJobIDs.contains(item.id),
+                      admissionError: ownershipError)
         }
         let report = AgentStatus(
             timestamp: ISO8601DateFormatter().string(from: Date()),

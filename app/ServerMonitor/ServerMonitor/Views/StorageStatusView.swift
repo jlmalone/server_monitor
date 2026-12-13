@@ -1579,6 +1579,7 @@ struct StorageStatusWindow: View {
         case "APFS_SNAPSHOT": validationLabel = "APFS snapshot validated"
         case "BTRFS_SNAPSHOT": validationLabel = "Btrfs snapshot validated"
         case "ZFS_SNAPSHOT": validationLabel = "ZFS snapshot validated"
+        case "FS_VERITY_FILES": validationLabel = "fs-verity files and live directories validated"
         default: validationLabel = "last successful scan"
         }
         return "\(revision) · \(validationLabel) \(scanAge) ago"

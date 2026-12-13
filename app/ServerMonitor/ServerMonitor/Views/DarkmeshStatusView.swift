@@ -17,6 +17,10 @@ struct DarkmeshStatusView: View {
             if let s = monitor.status {
                 probeGrid(s)
                 recoveryState(s)
+                if let machineID = s.machineID {
+                    Text("Machine ID \(machineID.uuidString.lowercased())")
+                        .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                }
                 if s.autoDisconnected || !s.autoDisconnectAt.isEmpty {
                     autoDisconnectFootnote(s)
                 }

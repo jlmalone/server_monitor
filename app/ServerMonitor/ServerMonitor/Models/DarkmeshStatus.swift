@@ -34,6 +34,7 @@ struct DarkmeshStatus: Codable, Equatable {
     let breakers: [String: Breaker]?
     let postureProfile: String?
     let postureReason: String?
+    var machineID: UUID? = nil
 
     enum CodingKeys: String, CodingKey {
         case timestamp
@@ -60,6 +61,7 @@ struct DarkmeshStatus: Codable, Equatable {
         case breakers
         case postureProfile       = "posture_profile"
         case postureReason        = "posture_reason"
+        case machineID            = "machine_id"
     }
 
     /// Recovery snapshot authored by the reconnect watchdog and merged into the

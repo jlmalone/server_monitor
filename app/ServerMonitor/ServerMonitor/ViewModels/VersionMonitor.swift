@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -32,6 +34,7 @@ struct VersionComponent: Codable, Identifiable {
 struct VersionsConfig: Codable {
     var components: [VersionComponent]
     var releaseManifestPath: String?
+    var rollbackArchives: [String: String]?
 
     static func load() -> VersionsConfig? {
         let path = (NSHomeDirectory() as NSString)
@@ -48,6 +51,12 @@ private struct PackagedVersions: Decodable {
         let artifactSha256: String
         let statusSchemasPublished: [Int]?
         let darkmeshStatusSchemasAccepted: [Int]?
+        let previousPackage: PreviousPackage?
+    }
+
+    struct PreviousPackage: Decodable {
+        let version: String
+        let artifactSha256: String
     }
 
     let schema: Int
@@ -68,6 +77,63 @@ private struct PackagedVersions: Decodable {
                   $0.artifactSha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
               }) else { return nil }
         return manifest
+    }
+}
+
+struct RollbackArchiveCheck: Identifiable {
+    enum Result: String {
+        case unconfigured = "Archive not configured"
+        case unknown = "Archive could not be verified"
+        case matches = "Archive digest matches"
+        case differs = "Archive digest differs"
+    }
+
+    let id: String
+    let version: String
+    let result: Result
+
+    fileprivate static func inspect(
+        _ component: String, pin: PackagedVersions.PreviousPackage, path: String?, deadline: TimeInterval
+    ) -> Self {
+        let result: Result
+        if let path {
+            result = digest(path, deadline: deadline).map { $0 == pin.artifactSha256 ? .matches : .differs } ?? .unknown
+        } else {
+            result = .unconfigured
+        }
+        return Self(id: component, version: pin.version, result: result)
+    }
+
+    private static func digest(_ path: String, deadline: TimeInterval) -> String? {
+        guard (path as NSString).isAbsolutePath, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        let limit = 512 * 1024 * 1024
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_size > 0, info.st_size <= off_t(limit) else { return nil }
+        var hash = SHA256()
+        var bytes = 0
+        do {
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                let chunk = try file.read(upToCount: min(64 * 1024, limit - bytes + 1)) ?? Data()
+                if chunk.isEmpty {
+                    var final = stat()
+                    guard off_t(bytes) == info.st_size, fstat(fd, &final) == 0,
+                          final.st_size == info.st_size,
+                          final.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+                          final.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec,
+                          ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                    return hash.finalize().map { String(format: "%02x", $0) }.joined()
+                }
+                bytes += chunk.count
+                guard bytes <= limit else { return nil }
+                hash.update(data: chunk)
+            }
+        } catch { return nil }
+        return nil
     }
 }
 
@@ -146,6 +212,7 @@ final class VersionMonitor: ObservableObject {
     @Published private(set) var releaseManifestUnavailable = false
     @Published private(set) var packagedAppVersion: String?
     @Published private(set) var statusSchemaChecks: [StatusSchemaCheck] = []
+    @Published private(set) var rollbackArchiveChecks: [RollbackArchiveCheck] = []
 
     private let config: VersionsConfig?
 
@@ -215,10 +282,22 @@ final class VersionMonitor: ObservableObject {
                                   accepted: packagedConsumer),
             ]
             let final = out
+            let archiveDeadline = ProcessInfo.processInfo.systemUptime + 10
+            let archiveChecks: [RollbackArchiveCheck] = (manifest?.components ?? [:])
+                .sorted { $0.key < $1.key }.compactMap { key, component in
+                    guard let pin = component.previousPackage, !pin.version.isEmpty,
+                          pin.artifactSha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                        return nil
+                    }
+                    return RollbackArchiveCheck.inspect(
+                        key, pin: pin, path: cfg.rollbackArchives?[key], deadline: archiveDeadline
+                    )
+                }
             await MainActor.run { [weak self] in
                 self?.components = final
                 self?.packagedAppVersion = manifest?.components["server-monitor"]?.version
                 self?.statusSchemaChecks = checks
+                self?.rollbackArchiveChecks = archiveChecks
                 self?.releaseManifestUnavailable = cfg.releaseManifestPath != nil && manifest == nil
                 self?.loading = false
                 self?.loadedOnce = true

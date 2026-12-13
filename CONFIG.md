@@ -346,6 +346,7 @@ Schema (`config/versions.example.json`):
 | `components[].command` | bounded argv executed directly; the first non-empty stdout line is the version |
 | `components[].enabled` | optional; set `false` to skip a component |
 | `releaseManifestPath` | optional absolute path to a local copy of the tap's `darkmesh-release-manifest.json` |
+| `rollbackArchives` | optional map from manifest component keys to absolute local archive paths |
 | `components[].manifestComponent` | optional exact component key in the manifest, such as `choam`. Configure `command` to report the installed version only |
 | `components[].runningCommand` | optional argv that reports the version of the running service, using the same version string format as the installed check |
 | `components[].commandOutput` | optional `releaseIdentity` to decode a structured installed release observation |
@@ -373,6 +374,10 @@ Absent or ambiguous running observations show unknown. These checks cover
 status document decoding only.
 The packaged Darkmesh comparison with this app reads the same accepted
 schema list used by the app's live status decoder.
+On Versions refresh, configured rollback archives are read locally and compared
+with the manifest's previous-package digest. The check accepts regular files
+up to 512 MiB and shares a ten-second reading budget. A digest match establishes
+archive identity only.
 
 Structured probes emit one JSON object with schema `1`, a `version`, and
 optional `sourceCommit` and `artifactSha256` values. Supply only independently

@@ -22,6 +22,14 @@ struct VersionsView: View {
                         ForEach(monitor.statusSchemaChecks) { check in
                             row(check.id, check.result, failed: check.incompatible)
                         }
+                        ForEach(monitor.rollbackArchiveChecks) { check in
+                            row("\(check.id) previous \(check.version)", check.result.rawValue,
+                                failed: check.result == .differs)
+                        }
+                        if !monitor.rollbackArchiveChecks.isEmpty {
+                            Text("Archive checks cover the recorded digest. Rollback compatibility is unverified.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
                         ForEach(monitor.components) { c in
                             row(c.label,
                                 c.version ?? (monitor.loading ? "…" : "unavailable"),

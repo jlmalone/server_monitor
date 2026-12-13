@@ -811,16 +811,36 @@ final class CatalogSearchModel: ObservableObject {
     }
 }
 
+private struct InfrastructureIncidentObservation: Equatable {
+    let key: String
+    let title: String
+    let detail: String
+    let observedAt: Date
+    let maximumAge: TimeInterval
+    let isOpen: Bool
+}
+
+private struct InfrastructureIncident: Codable, Identifiable {
+    let id: UUID
+    let key: String
+    let title: String
+    let detail: String
+    let openedAt: Date
+    var acknowledgedAt: Date?
+    var resolvedAt: Date?
+}
+
 struct StorageStatusWindow: View {
     @ObservedObject var monitor: StorageMonitor
     @ObservedObject var darkmesh: DarkmeshStatusMonitor
     @ObservedObject var transfers: TransfersMonitor
     @ObservedObject var versions: VersionMonitor
     @StateObject private var search = CatalogSearchModel()
-    private enum SectionName { case overview, drives, catalog }
+    private enum SectionName { case overview, drives, catalog, incidents }
     @State private var section: SectionName = .overview
     @State private var maintenanceIssue: CatalogMaintenanceReport.Issue?
     @State private var diagnosticReport: String?
+    @AppStorage("infrastructureIncidentHistory") private var incidentHistory = Data()
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -829,6 +849,7 @@ struct StorageStatusWindow: View {
                 Button("Overview") { section = .overview }
                 Button("Drives") { section = .drives }
                 Button("Search Sietch") { section = .catalog }
+                Button("Incidents") { section = .incidents }
                 Button("Diagnostics") { diagnosticReport = makeDiagnosticReport() }
                 Button("Refresh") {
                     monitor.refresh()
@@ -840,6 +861,7 @@ struct StorageStatusWindow: View {
             case .overview: overview
             case .drives: drives
             case .catalog: catalog
+            case .incidents: incidentCenter
             }
         }
         .padding(20).frame(minWidth: 720, minHeight: 480)
@@ -864,13 +886,123 @@ struct StorageStatusWindow: View {
         .onAppear {
             monitor.refresh(includePeers: false)
             refreshMaintenanceStatus()
+            recordIncidents(incidentObservations)
         }
+        .onChange(of: incidentObservations) { recordIncidents($0) }
         .onDisappear { monitor.stop(); search.invalidate() }
     }
 
     private func refreshMaintenanceStatus() {
         maintenanceIssue = search.sources.first(where: { $0.id == search.selected })
             .flatMap { CatalogMaintenanceReport.issue(for: $0) }
+    }
+
+    private var incidentObservations: [InfrastructureIncidentObservation] {
+        var observations: [InfrastructureIncidentObservation] = []
+        if let status = darkmesh.status {
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = parser.date(from: status.timestamp) ?? ISO8601DateFormatter().date(from: status.timestamp) {
+                let limit = min(60, max(10, status.maxAgeSeconds ?? 60))
+                observations.append(.init(key: "internet", title: "Internet unavailable",
+                                          detail: "Darkmesh reported that its internet check failed.",
+                                          observedAt: date, maximumAge: TimeInterval(limit), isOpen: !status.internetOk))
+            }
+        }
+        if let date = transfers.lastRefreshAt {
+            observations.append(.init(key: "transfer-refresh", title: "Transfer observation failed",
+                                      detail: transfers.lastError ?? "", observedAt: date, maximumAge: 60,
+                                      isOpen: transfers.lastError != nil))
+        }
+        for machine in monitor.machines where machine.state == "Storage read" {
+            guard let date = machine.observed else { continue }
+            for drive in machine.drives where drive.total > 0 && drive.free >= 0 && drive.free <= drive.total {
+                let key = "storage:\(machine.id.utf8.count):\(machine.id)\(drive.device.utf8.count):\(drive.device)\(drive.mount)"
+                observations.append(.init(key: key, title: "Low free space on \(machine.name)",
+                                          detail: "\(drive.mount) had \(StorageDrive.bytes(drive.free)) free.",
+                                          observedAt: date, maximumAge: 300,
+                                          isOpen: Double(drive.free) / Double(drive.total) < 0.1))
+            }
+        }
+        return observations
+    }
+
+    private var incidents: [InfrastructureIncident] {
+        guard incidentHistory.count <= 256 * 1024 else { return [] }
+        return (try? JSONDecoder().decode([InfrastructureIncident].self, from: incidentHistory)) ?? []
+    }
+
+    private func recordIncidents(_ observations: [InfrastructureIncidentObservation]) {
+        var history = incidents
+        var changed = false
+        let now = Date()
+        var active = history.filter { $0.resolvedAt == nil }.count
+        for observation in observations {
+            guard (0...observation.maximumAge).contains(now.timeIntervalSince(observation.observedAt)) else { continue }
+            if let index = history.firstIndex(where: { $0.key == observation.key && $0.resolvedAt == nil }) {
+                if !observation.isOpen && observation.observedAt > history[index].openedAt {
+                    history[index].resolvedAt = observation.observedAt
+                    active -= 1
+                    changed = true
+                }
+            } else if observation.isOpen && active < 64 &&
+                        !history.contains(where: { $0.key == observation.key && ($0.resolvedAt ?? .distantPast) >= observation.observedAt }) {
+                history.append(InfrastructureIncident(id: UUID(), key: observation.key,
+                                                      title: observation.title, detail: String(observation.detail.prefix(512)),
+                                                      openedAt: observation.observedAt))
+                active += 1
+                changed = true
+            }
+        }
+        if changed { saveIncidents(history) }
+    }
+
+    private func saveIncidents(_ history: [InfrastructureIncident]) {
+        let active = history.filter { $0.resolvedAt == nil }
+        let resolved = history.filter { $0.resolvedAt != nil }.sorted {
+            ($0.resolvedAt ?? .distantPast) > ($1.resolvedAt ?? .distantPast)
+        }
+        if let data = try? JSONEncoder().encode(active + Array(resolved.prefix(64))), data.count <= 256 * 1024 {
+            incidentHistory = data
+        }
+    }
+
+    private func acknowledgeIncident(_ id: UUID) {
+        var history = incidents
+        guard let index = history.firstIndex(where: { $0.id == id && $0.acknowledgedAt == nil }) else { return }
+        history[index].acknowledgedAt = Date()
+        saveIncidents(history)
+    }
+
+    private var incidentCenter: some View {
+        let history = incidents
+        return List {
+            Section("Open incidents") {
+                if !history.contains(where: { $0.resolvedAt == nil }) { Text("No open incidents recorded") }
+                ForEach(history.filter { $0.resolvedAt == nil }) { incident in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(incident.title).font(.headline)
+                        Text(incident.detail)
+                        Text("Observed \(incident.openedAt.formatted())").foregroundStyle(.secondary)
+                        if let acknowledged = incident.acknowledgedAt {
+                            Text("Acknowledged \(acknowledged.formatted())").foregroundStyle(.secondary)
+                        } else {
+                            Button("Acknowledge") { acknowledgeIncident(incident.id) }
+                        }
+                    }
+                }
+            }
+            Section("Resolved incidents") {
+                ForEach(history.filter { $0.resolvedAt != nil }) { incident in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(incident.title)
+                        if let resolved = incident.resolvedAt {
+                            Text("Resolved \(resolved.formatted())").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func makeDiagnosticReport() -> String {

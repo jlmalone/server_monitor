@@ -15,6 +15,7 @@ import { logsCommand } from './commands/logs.js';
 import { secretsSyncCommand } from './commands/secrets-sync.js';
 import { cursorPreflightCommand } from './commands/cursor-preflight.js';
 import { networkStatusCommand } from './commands/network-status.js';
+import { doctorCommand } from './commands/doctor.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf-8'));
@@ -111,5 +112,10 @@ program
   .command('network-status')
   .description('Report macOS metering and Low Data Mode as JSON without network traffic')
   .action(networkStatusCommand);
+
+program
+  .command('doctor')
+  .description('Summarize local infrastructure observations as JSON without running probes')
+  .action(doctorCommand);
 
 await program.parseAsync();

@@ -1,0 +1,200 @@
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+
+const maximumBytes = 256 * 1024;
+const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const integer = value => Number.isSafeInteger(value) && value >= 0;
+
+function readObservation(path) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maximumBytes) return { state: 'invalid-file' };
+    const buffer = Buffer.alloc(maximumBytes + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const bytes = readSync(fd, buffer, length, buffer.length - length, null);
+      if (bytes === 0) break;
+      length += bytes;
+    }
+    const final = fstatSync(fd);
+    if (length > maximumBytes || length !== stat.size || final.ctimeMs !== stat.ctimeMs) {
+      return { state: 'incomplete-read' };
+    }
+    const value = JSON.parse(buffer.toString('utf8', 0, length));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { state: 'invalid-report' };
+    return { state: 'read', value, modifiedAt: stat.mtimeMs };
+  } catch (error) {
+    const state = error.code === 'ENOENT' ? 'missing' : 'unavailable';
+    return { state };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function fresh(value, now, maximumSeconds) {
+  if (typeof value !== 'string' || !timestamp.test(value)) return false;
+  const age = now - Date.parse(value);
+  return age >= 0 && age <= maximumSeconds * 1000;
+}
+
+function lastReport(path, now, dateField, maximumSeconds, validate) {
+  const file = readObservation(path);
+  if (file.state !== 'read') return { state: file.state };
+  const { value, modifiedAt } = file;
+  if (!validate(value)) return { state: 'invalid-report' };
+  const age = now - modifiedAt;
+  const maximum = typeof maximumSeconds === 'function' ? maximumSeconds(value) : maximumSeconds;
+  if (age < 0 || age > maximum * 1000 || !fresh(value[dateField], now, maximum)) {
+    return { state: 'unverified-freshness', observedAt: value[dateField] ?? null };
+  }
+  return { state: 'current', observedAt: value[dateField], value };
+}
+
+function network(now) {
+  const { value, ...evidence } = lastReport('/tmp/darkmesh-status.json', now, 'timestamp', report =>
+    integer(report.max_age_seconds) ? Math.max(10, Math.min(60, report.max_age_seconds)) : 60,
+  report => [3, 4, 5].includes(report.schema) && typeof report.internet_ok === 'boolean' &&
+    (report.schema !== 5 || (typeof report.machine_id === 'string' && uuid.test(report.machine_id))));
+  if (!value) return evidence;
+  const pf = value.pf;
+  const confirmed = pf?.healthcheck_validated === true && pf.evidence_reason === 'confirmed' &&
+    pf.operation_succeeded !== false && pf.pf_enabled === true && pf.pf_anchor === 'com.apple/vpn-guard' &&
+    pf.pf_anchor_evaluated === true && typeof pf.pf_kill_active === 'boolean' &&
+    pf.pf_kill_requested === pf.pf_kill_active && fresh(pf.checked_at, now, 120);
+  return {
+    ...evidence,
+    internetAvailable: value.internet_ok,
+    posture: value.posture_profile ?? null,
+    supervisorHealthy: typeof value.services_ok === 'boolean' ? value.services_ok : null,
+    containment: confirmed ? (pf.pf_kill_active ? 'confirmed-blocking' : 'confirmed-clear') : 'unverified',
+  };
+}
+
+function supervisor(path, now) {
+  const { value, ...evidence } = lastReport(path, now, 'timestamp', 90, report => {
+    if (report.schema !== 2 || !Array.isArray(report.scheduledJobs) || report.scheduledJobs.length > 256) return false;
+    const ids = report.scheduledJobs.map(job => job?.id);
+    return ids.every(id => typeof id === 'string' && id.length > 0) && new Set(ids).size === ids.length;
+  });
+  if (!value) return evidence;
+  return {
+    ...evidence,
+    configLoaded: value.configLoaded === true,
+    jobs: value.scheduledJobs.map(job => ({
+      id: job.id,
+      running: job.running === true,
+      waitingForAdmission: job.waitingForAdmission === true,
+      terminationUncertain: job.terminationUncertain === true,
+      runID: job.runID ?? null,
+      lastRunAt: job.lastRunAt ?? null,
+      lastExitStatus: job.lastExitStatus ?? null,
+    })),
+    removedJobHolds: value.removedJobHolds ?? {},
+  };
+}
+
+function queues(configPath, home, now) {
+  const config = readObservation(configPath);
+  if (config.state !== 'read') return { state: config.state };
+  if (!Array.isArray(config.value.sources)) return { state: 'invalid-report' };
+  const sources = config.value.sources.slice(0, 16).map(source => {
+    const label = typeof source?.label === 'string' ? source.label : null;
+    const configured = source?.statusFile;
+    if (typeof configured !== 'string') return { label, state: 'no-local-snapshot' };
+    const path = configured.startsWith('~/') ? join(home, configured.slice(2)) : configured;
+    if (!isAbsolute(path)) return { label, state: 'invalid-path' };
+    const maximumAge = Number.isFinite(source.maxActiveSnapshotAgeSeconds)
+      ? Math.min(300, Math.max(10, source.maxActiveSnapshotAgeSeconds)) : 30;
+    const { value, ...evidence } = lastReport(path, now, 'generatedAt', maximumAge, report =>
+      ['running', 'pending', 'failed'].every(key => integer(report.summary?.[key])));
+    const counts = value ? {
+      running: value.summary.running, pending: value.summary.pending, failed: value.summary.failed,
+    } : null;
+    return { label, ...evidence, counts };
+  });
+  return { state: 'observations', sources, omittedSources: config.value.sources.length - sources.length };
+}
+
+function storage(path, now) {
+  const cache = readObservation(path);
+  if (cache.state !== 'read') return { state: cache.state };
+  if (cache.value.schema !== 1 || !Array.isArray(cache.value.machines)) return { state: 'invalid-report' };
+  const machines = cache.value.machines.flatMap(machine => {
+    // Swift JSONEncoder Date values are seconds since 2001-01-01.
+    const observed = (machine?.observed + 978307200) * 1000;
+    if (typeof machine?.name !== 'string' || !Number.isFinite(machine.observed) ||
+        observed > now || observed < 0 || !Array.isArray(machine.drives)) return [];
+    const drives = machine.drives.filter(drive => typeof drive?.mount === 'string' &&
+      integer(drive.total) && integer(drive.free) && drive.total > 0 && drive.free <= drive.total);
+    return [{
+      name: machine.name, observedAt: new Date(observed).toISOString(),
+      mountedFilesystems: drives.length,
+      lowSpaceFilesystems: drives.filter(drive => drive.free / drive.total < 0.1).length,
+      invalidEntries: machine.drives.length - drives.length,
+    }];
+  });
+  return { state: 'cached', machines, invalidEntries: cache.value.machines.length - machines.length };
+}
+
+function catalogs(path, agent) {
+  const file = readObservation(path);
+  if (file.state !== 'read') return { state: file.state };
+  if (!Array.isArray(file.value.catalogs)) return { state: 'invalid-report' };
+  const offline = file.value.catalogs.filter(item => item?.kind === 'offlineCatalog');
+  const sources = offline.slice(0, 32).map(item => {
+    const name = item.name ?? null;
+    const jobID = item.maintenanceJobID;
+    if (typeof jobID !== 'string') return { name, state: 'maintenance-unassigned' };
+    if (item.maintenanceStatusPath) return { name, jobID, state: 'custom-status-source-unread' };
+    if (agent.state !== 'current') return { name, jobID, state: 'supervisor-observation-unavailable' };
+    const job = agent.jobs.find(candidate => candidate.id === jobID);
+    if (job) return { name, state: 'job-observed', observedAt: agent.observedAt, job };
+    const runID = Object.hasOwn(agent.removedJobHolds, jobID) ? agent.removedJobHolds[jobID] : null;
+    return { name, jobID, runID, state: runID ? 'removed-job-holds-admission' : 'job-unobserved' };
+  });
+  return { state: 'observations', sources, omittedSources: offline.length - sources.length };
+}
+
+function releases(path) {
+  const config = readObservation(path);
+  if (config.state !== 'read') return { state: config.state };
+  const manifestPath = config.value.releaseManifestPath;
+  if (typeof manifestPath !== 'string' || !isAbsolute(manifestPath)) return { state: 'manifest-unconfigured' };
+  const manifest = readObservation(manifestPath);
+  if (manifest.state !== 'read') return { state: manifest.state };
+  const { schema, components } = manifest.value;
+  if (schema !== 1 || !components || typeof components !== 'object' || Array.isArray(components) ||
+      !Object.values(components).every(component => typeof component?.version === 'string' && component.version.length &&
+        /^[0-9a-f]{40}$/.test(component.sourceCommit) && /^[0-9a-f]{64}$/.test(component.artifactSha256))) {
+    return { state: 'invalid-report' };
+  }
+  const published = components.darkmesh?.statusSchemasPublished;
+  const accepted = components['server-monitor']?.darkmeshStatusSchemasAccepted;
+  const listsKnown = [published, accepted].every(list => Array.isArray(list) && list.length && list.every(integer));
+  return {
+    state: 'packaged-declarations',
+    packagedStatusCompatibility: listsKnown ? published.every(schema => accepted.includes(schema)) : null,
+  };
+}
+
+export function doctorCommand() {
+  const now = Date.now();
+  const home = homedir();
+  const support = join(home, 'Library', 'Application Support', 'ServerMonitor');
+  const config = join(home, '.config', 'server-monitor');
+  const agent = supervisor(join(support, 'infrastructure-agent-status.json'), now);
+  console.log(JSON.stringify({
+    schema: 1,
+    capturedAt: new Date(now).toISOString(),
+    network: network(now),
+    supervisor: agent,
+    transfers: queues(join(config, 'transfers.json'), home, now),
+    storage: storage(join(support, 'StorageCache', 'observations.json'), now),
+    catalogs: catalogs(join(config, 'storage.json'), agent),
+    releases: releases(join(config, 'versions.json')),
+  }, null, 2));
+}

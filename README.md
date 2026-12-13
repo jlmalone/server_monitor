@@ -193,6 +193,12 @@ next page.
 | `sm logs <name> --error` | Tail service stderr logs |
 | `sm cursor-preflight --repair` | Check local login structure, repair permissions, and install the file-store launcher |
 | `sm network-status` | Read macOS network metering and Low Data Mode as JSON |
+| `sm doctor` | Summarize local infrastructure observations as JSON |
+
+`sm doctor` reads local status files, cached storage observations, configured
+local queue snapshots, and packaged release declarations. It launches no
+probes or configured commands. Missing or stale status remains visible, and
+packaged compatibility is reported separately from running software.
 
 Run `sm network-status` before an operation that might download dependencies or transfer large
 artifacts. The command uses the local macOS Network framework and requires an installed Swift

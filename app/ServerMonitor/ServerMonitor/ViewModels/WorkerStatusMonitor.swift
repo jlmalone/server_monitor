@@ -250,6 +250,7 @@ final class TransfersMonitor: ObservableObject {
     @Published private(set) var retryMessage: String?
     @Published private(set) var retryingID: String?
     @Published private(set) var isRefreshing = false
+    @Published private(set) var lastRefreshAt: Date?
     let configured: Bool
 
     private let config: TransfersConfig?
@@ -416,6 +417,7 @@ final class TransfersMonitor: ObservableObject {
                 self.queueFailed = fqf
                 self.receiptAttention = fra
                 self.lastError = warning
+                self.lastRefreshAt = Date()
                 self.isRefreshing = false
                 self.scheduleNext()
             }

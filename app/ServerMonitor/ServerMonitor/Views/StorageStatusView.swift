@@ -774,32 +774,120 @@ final class CatalogSearchModel: ObservableObject {
 
 struct StorageStatusWindow: View {
     @ObservedObject var monitor: StorageMonitor
+    @ObservedObject var darkmesh: DarkmeshStatusMonitor
+    @ObservedObject var transfers: TransfersMonitor
+    @ObservedObject var versions: VersionMonitor
     @StateObject private var search = CatalogSearchModel()
-    @State private var showSearch = false
+    private enum SectionName { case overview, drives, catalog }
+    @State private var section: SectionName = .overview
     @State private var maintenanceIssue: CatalogMaintenanceReport.Issue?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Storage Status", systemImage: "externaldrive").font(.title2)
+                Label("Infrastructure", systemImage: "desktopcomputer").font(.title2)
                 Spacer()
-                Button("Drives") { showSearch = false }
-                Button("Search Sietch") { showSearch = true }
+                Button("Overview") { section = .overview }
+                Button("Drives") { section = .drives }
+                Button("Search Sietch") { section = .catalog }
                 Button("Refresh") {
                     monitor.refresh()
                     refreshMaintenanceStatus()
                 }.disabled(monitor.busy)
                 if monitor.busy { Button("Stop") { monitor.stop() } }
             }
-            if showSearch { catalog } else { drives }
+            switch section {
+            case .overview: overview
+            case .drives: drives
+            case .catalog: catalog
+            }
         }
         .padding(20).frame(minWidth: 720, minHeight: 480)
-        .onAppear { monitor.refresh(includePeers: false) }
+        .onAppear {
+            monitor.refresh(includePeers: false)
+            refreshMaintenanceStatus()
+        }
         .onDisappear { monitor.stop(); search.invalidate() }
     }
 
     private func refreshMaintenanceStatus() {
         maintenanceIssue = search.sources.first(where: { $0.id == search.selected })
             .flatMap { CatalogMaintenanceReport.issue(for: $0) }
+    }
+
+    private var overview: some View {
+        List {
+            Section("Local network") {
+                if let status = darkmesh.status {
+                    overviewRow("Internet", status.internetOk ? "Available" : "Unavailable")
+                    overviewRow("Selected posture", status.postureProfile ?? "Unknown")
+                    overviewRow("Infrastructure supervisor", status.servicesHealthy ? "Healthy" : "Degraded")
+                    let containment = status.vpnTransferClientBlocked.map {
+                        $0 ? "Confirmed blocking" : "Confirmed clear"
+                    } ?? "Unverified"
+                    overviewRow("Transfer containment", containment)
+                    overviewRow("Reported at", status.timestamp)
+                } else {
+                    Text(darkmesh.staleReason ?? darkmesh.schemaError ?? "Current network observation unavailable")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("Transfer queues") {
+                if let checked = transfers.lastRefreshAt {
+                    Text("Last refresh attempt \(checked, style: .relative) ago").foregroundStyle(.secondary)
+                    if let warning = transfers.lastError {
+                        Text(warning).foregroundStyle(.secondary)
+                    } else {
+                        overviewRow("Reported work", "\(transfers.running) active · \(transfers.pending) pending · \(transfers.failed) need attention")
+                    }
+                } else {
+                    Text(transfers.configured ? "Waiting for transfer observations" : "Transfer sources are not configured")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("Storage observations") {
+                if monitor.machines.isEmpty { Text("No storage observations yet").foregroundStyle(.secondary) }
+                ForEach(monitor.machines) { machine in
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let observed = machine.observed {
+                            overviewRow(machine.name, "\(machine.drives.count) mounted filesystems · \(machine.state)")
+                            Text("Observed \(observed, style: .relative) ago").font(.caption2).foregroundStyle(.secondary)
+                            ForEach(machine.drives.filter { $0.total > 0 && Double($0.free) / Double($0.total) < 0.1 }) { drive in
+                                Label("\(drive.mount) has \(StorageDrive.bytes(drive.free)) free", systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                            }
+                        } else {
+                            overviewRow(machine.name, machine.state)
+                        }
+                    }
+                }
+            }
+            Section("Catalog maintenance") {
+                if let issue = maintenanceIssue {
+                    Button(issue.title) { section = .catalog }.buttonStyle(.borderless)
+                    Text(issue.detail).foregroundStyle(.secondary)
+                } else {
+                    Text("No catalog maintenance issue available").foregroundStyle(.secondary)
+                }
+            }
+            if versions.loadedOnce {
+                Section("Release status schemas") {
+                    if versions.releaseManifestUnavailable {
+                        Text("Packaged release manifest unavailable").foregroundStyle(.secondary)
+                    }
+                    ForEach(versions.statusSchemaChecks) { check in
+                        overviewRow(check.id, check.result)
+                    }
+                }
+            }
+        }
+    }
+
+    private func overviewRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+        }
     }
     private var drives: some View {
         VStack(alignment: .leading) {

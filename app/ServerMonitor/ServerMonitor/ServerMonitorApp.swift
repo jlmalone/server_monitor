@@ -422,8 +422,10 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
     private func showStorageStatus() {
         popover.performClose(nil)
         if storageWindow == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: StorageStatusWindow(monitor: storage)))
-            window.title = "Storage Status"
+            let window = NSWindow(contentViewController: NSHostingController(rootView: StorageStatusWindow(
+                monitor: storage, darkmesh: darkmesh, transfers: transfers, versions: versions
+            )))
+            window.title = "Infrastructure"
             window.setContentSize(NSSize(width: 860, height: 600))
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.isReleasedWhenClosed = false

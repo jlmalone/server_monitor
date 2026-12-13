@@ -65,50 +65,95 @@ private struct CatalogMaintenanceReport: Decodable {
         let terminationReason: String?
     }
 
+    struct Assessment {
+        let sourceID: String
+        let incidentKey: String
+        let freshAt: Date
+        let issue: Issue?
+        let succeededAt: Date?
+    }
+
     let schema: Int
     let timestamp: String?
+    let configLoaded: Bool?
     let scheduledJobs: [Job]
     let removedJobHolds: [String: UUID]?
     let removedJobOwnership: [String: RemovedJob]?
 
-    static func issue(for source: StorageConfiguration.Catalog) -> Issue? {
-        guard source.kind == "offlineCatalog", let jobID = source.maintenanceJobID else { return nil }
+    static func assessments(for sources: [StorageConfiguration.Catalog]) -> [Assessment] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let statusURL: URL
-        if let path = source.maintenanceStatusPath {
-            guard (path as NSString).isAbsolutePath else { return nil }
-            statusURL = URL(fileURLWithPath: path)
-        } else {
-            statusURL = home.appendingPathComponent("Library/Application Support/ServerMonitor/infrastructure-agent-status.json")
+        let defaultURL = home.appendingPathComponent("Library/Application Support/ServerMonitor/infrastructure-agent-status.json")
+        let now = Date()
+        var reports: [URL: CatalogMaintenanceReport] = [:]
+        var attempted = Set<URL>()
+        return sources.filter { $0.kind == "offlineCatalog" && $0.maintenanceJobID != nil }.prefix(32).compactMap { source -> Assessment? in
+            guard let jobID = source.maintenanceJobID else { return nil }
+            let url: URL
+            if let path = source.maintenanceStatusPath {
+                guard (path as NSString).isAbsolutePath else { return nil }
+                url = URL(fileURLWithPath: path).standardizedFileURL
+            } else {
+                url = defaultURL
+            }
+            if !attempted.contains(url), attempted.count < 8 {
+                attempted.insert(url)
+                reports[url] = read(url, now: now)
+            }
+            guard let report = reports[url] else { return nil }
+            let key = "catalog:\(url.path.utf8.count):\(url.path)\(jobID)"
+            return report.assess(sourceID: source.id, key: key, jobID: jobID, now: now)
         }
-        guard (try? statusURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-              let handle = try? FileHandle(forReadingFrom: statusURL) else { return nil }
+    }
+
+    private static func read(_ url: URL, now: Date) -> Self? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         let limit = 128 * 1024
-        guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
-              let report = try? JSONDecoder().decode(Self.self, from: data), report.schema == 2 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_size > 0, info.st_size <= off_t(limit),
+              (0...90).contains(now.timeIntervalSince1970 - TimeInterval(info.st_mtimespec.tv_sec)),
+              let data = try? handle.read(upToCount: limit + 1), data.count == Int(info.st_size),
+              let report = try? JSONDecoder().decode(Self.self, from: data), report.schema == 2,
+              report.configLoaded == true else { return nil }
+        return report
+    }
+
+    private func assess(sourceID: String, key: String, jobID: String, now: Date) -> Assessment? {
         let parser = ISO8601DateFormatter()
-        let now = Date()
-        let reportTime = report.timestamp.flatMap { parser.date(from: $0) }.flatMap { $0 <= now ? $0 : nil }
-        guard let job = report.scheduledJobs.first(where: { $0.id == jobID }) else {
-            let ownership = report.removedJobOwnership?[jobID]
-            guard let date = reportTime, let runID = ownership?.runID ?? report.removedJobHolds?[jobID] else { return nil }
-            return Issue(title: "Removed catalog maintenance job still holds admission",
+        guard let reportTime = timestamp.flatMap({ parser.date(from: $0) }),
+              (0...90).contains(now.timeIntervalSince(reportTime)) else { return nil }
+        func assessment(issue: Issue? = nil, succeededAt: Date? = nil) -> Assessment {
+            Assessment(sourceID: sourceID, incidentKey: key, freshAt: reportTime, issue: issue, succeededAt: succeededAt)
+        }
+        let jobs = scheduledJobs.filter { $0.id == jobID }
+        guard jobs.count <= 1 else { return nil }
+        guard let job = jobs.first else {
+            let ownership = removedJobOwnership?[jobID]
+            guard let runID = ownership?.runID ?? removedJobHolds?[jobID] else { return nil }
+            return assessment(issue: Issue(title: "Removed catalog maintenance job still holds admission",
                          detail: ownership?.terminationReason ?? "The supervisor has no recorded completion for this run.",
-                         reportedAt: date, runID: runID)
+                         reportedAt: reportTime, runID: runID))
         }
         if job.terminationUncertain == true {
-            guard let date = reportTime else { return nil }
-            return Issue(title: "Catalog maintenance reported an unresolved run",
+            return assessment(issue: Issue(title: "Catalog maintenance reported an unresolved run",
                          detail: job.terminationReason ?? "The supervisor has no recorded completion for this run.",
-                         reportedAt: date, runID: job.runID)
+                         reportedAt: reportTime, runID: job.runID))
         }
-        guard job.running != true, job.lastExitStatus == 77,
-              let timestamp = job.lastRunAt, let date = parser.date(from: timestamp),
-              date <= now else { return nil }
-        return Issue(title: "Catalog maintenance reported a permission failure",
-                     detail: "Restore the scheduled scanner’s access to its volume and state directory.",
-                     reportedAt: date)
+        guard job.running == false, let status = job.lastExitStatus,
+              let date = job.lastRunAt.flatMap({ parser.date(from: $0) }),
+              date <= reportTime else { return nil }
+        if status == 77 {
+            return assessment(issue: Issue(title: "Catalog maintenance reported a permission failure",
+                        detail: "Restore the scheduled scanner’s access to its volume and state directory.",
+                        reportedAt: date))
+        }
+        if status == 0 && job.terminationUncertain == false && job.runID == nil {
+            return assessment(succeededAt: date)
+        }
+        return nil
     }
 }
 
@@ -818,6 +863,7 @@ private struct InfrastructureIncidentObservation: Equatable {
     let observedAt: Date
     let maximumAge: TimeInterval
     let isOpen: Bool
+    var freshnessAt: Date? = nil
 }
 
 private struct InfrastructureIncident: Codable, Identifiable {
@@ -838,7 +884,7 @@ struct StorageStatusWindow: View {
     @StateObject private var search = CatalogSearchModel()
     private enum SectionName { case overview, drives, catalog, incidents }
     @State private var section: SectionName = .overview
-    @State private var maintenanceIssue: CatalogMaintenanceReport.Issue?
+    @State private var maintenanceAssessments: [CatalogMaintenanceReport.Assessment] = []
     @State private var diagnosticReport: String?
     @AppStorage("infrastructureIncidentHistory") private var incidentHistory = Data()
     var body: some View {
@@ -849,7 +895,10 @@ struct StorageStatusWindow: View {
                 Button("Overview") { section = .overview }
                 Button("Drives") { section = .drives }
                 Button("Search Sietch") { section = .catalog }
-                Button("Incidents") { section = .incidents }
+                Button("Incidents") {
+                    refreshMaintenanceStatus()
+                    section = .incidents
+                }
                 Button("Diagnostics") { diagnosticReport = makeDiagnosticReport() }
                 Button("Refresh") {
                     monitor.refresh()
@@ -893,8 +942,11 @@ struct StorageStatusWindow: View {
     }
 
     private func refreshMaintenanceStatus() {
-        maintenanceIssue = search.sources.first(where: { $0.id == search.selected })
-            .flatMap { CatalogMaintenanceReport.issue(for: $0) }
+        maintenanceAssessments = CatalogMaintenanceReport.assessments(for: search.sources)
+    }
+
+    private var maintenanceIssue: CatalogMaintenanceReport.Issue? {
+        maintenanceAssessments.first { $0.sourceID == search.selected }?.issue
     }
 
     private var incidentObservations: [InfrastructureIncidentObservation] {
@@ -924,6 +976,18 @@ struct StorageStatusWindow: View {
                                           isOpen: Double(drive.free) / Double(drive.total) < 0.1))
             }
         }
+        for assessment in maintenanceAssessments {
+            if let issue = assessment.issue {
+                let detail = issue.runID.map { "\(issue.detail) Run ID \($0.uuidString)." } ?? issue.detail
+                observations.append(.init(key: assessment.incidentKey, title: issue.title, detail: detail,
+                                          observedAt: issue.reportedAt, maximumAge: 90, isOpen: true,
+                                          freshnessAt: assessment.freshAt))
+            } else if let date = assessment.succeededAt {
+                observations.append(.init(key: assessment.incidentKey, title: "", detail: "",
+                                          observedAt: date, maximumAge: 90, isOpen: false,
+                                          freshnessAt: assessment.freshAt))
+            }
+        }
         return observations
     }
 
@@ -938,7 +1002,8 @@ struct StorageStatusWindow: View {
         let now = Date()
         var active = history.filter { $0.resolvedAt == nil }.count
         for observation in observations {
-            guard (0...observation.maximumAge).contains(now.timeIntervalSince(observation.observedAt)) else { continue }
+            let evidenceTime = observation.freshnessAt ?? observation.observedAt
+            guard (0...observation.maximumAge).contains(now.timeIntervalSince(evidenceTime)) else { continue }
             if let index = history.firstIndex(where: { $0.key == observation.key && $0.resolvedAt == nil }) {
                 if !observation.isOpen && observation.observedAt > history[index].openedAt {
                     history[index].resolvedAt = observation.observedAt

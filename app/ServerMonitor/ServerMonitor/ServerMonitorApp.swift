@@ -164,6 +164,7 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
     private let backgroundService: BackgroundServiceManager
     private var network: NetworkPostureMonitor?
     private let storage = StorageMonitor()
+    private lazy var incidentMonitor = InfrastructureIncidentMonitor(monitor: storage, darkmesh: darkmesh, transfers: transfers)
     private var storageWindow: NSWindow?
 
     private var statusItem: NSStatusItem?
@@ -200,6 +201,7 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
         popover.delegate = self
 
         observeStatusChanges()
+        _ = incidentMonitor
 
         // SwiftUI constructs its App value before AppKit has completed startup
         // on some macOS releases. Creating an NSStatusItem synchronously from
@@ -423,7 +425,8 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
         popover.performClose(nil)
         if storageWindow == nil {
             let window = NSWindow(contentViewController: NSHostingController(rootView: StorageStatusWindow(
-                monitor: storage, darkmesh: darkmesh, transfers: transfers, versions: versions
+                monitor: storage, darkmesh: darkmesh, transfers: transfers, versions: versions,
+                incidentMonitor: incidentMonitor
             )))
             window.title = "Infrastructure"
             window.setContentSize(NSSize(width: 860, height: 600))

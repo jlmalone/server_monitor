@@ -5,11 +5,11 @@ import Darwin
 import Foundation
 import SwiftUI
 
-struct StorageConfiguration: Decodable {
-    struct Host: Decodable { let address: String; let ssh: String }
-    struct Catalog: Decodable, Identifiable {
-        struct RootLabel: Decodable { let machine: String; let drive: String }
-        struct DeviceBinding: Decodable, Equatable {
+struct StorageConfiguration: Decodable, Sendable {
+    struct Host: Decodable, Sendable { let address: String; let ssh: String }
+    struct Catalog: Decodable, Identifiable, Sendable {
+        struct RootLabel: Decodable, Sendable { let machine: String; let drive: String }
+        struct DeviceBinding: Decodable, Equatable, Sendable {
             let origin: UUID
             let root: UUID
             let physicalDevice: UUID
@@ -42,8 +42,8 @@ struct StorageConfiguration: Decodable {
     }
 }
 
-private struct CatalogMaintenanceReport: Decodable {
-    struct Issue {
+fileprivate struct CatalogMaintenanceReport: Decodable {
+    struct Issue: Sendable {
         let title: String
         let detail: String
         let reportedAt: Date
@@ -65,7 +65,7 @@ private struct CatalogMaintenanceReport: Decodable {
         let terminationReason: String?
     }
 
-    struct Assessment {
+    struct Assessment: Sendable {
         let sourceID: String
         let incidentKey: String
         let freshAt: Date
@@ -866,7 +866,7 @@ private struct InfrastructureIncidentObservation: Equatable {
     var freshnessAt: Date? = nil
 }
 
-private struct InfrastructureIncident: Codable, Identifiable {
+fileprivate struct InfrastructureIncident: Codable, Identifiable {
     let id: UUID
     let key: String
     let title: String
@@ -876,77 +876,60 @@ private struct InfrastructureIncident: Codable, Identifiable {
     var resolvedAt: Date?
 }
 
-struct StorageStatusWindow: View {
-    @ObservedObject var monitor: StorageMonitor
-    @ObservedObject var darkmesh: DarkmeshStatusMonitor
-    @ObservedObject var transfers: TransfersMonitor
-    @ObservedObject var versions: VersionMonitor
-    @StateObject private var search = CatalogSearchModel()
-    private enum SectionName { case overview, drives, catalog, incidents }
-    @State private var section: SectionName = .overview
-    @State private var maintenanceAssessments: [CatalogMaintenanceReport.Assessment] = []
-    @State private var diagnosticReport: String?
-    @AppStorage("infrastructureIncidentHistory") private var incidentHistory = Data()
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Infrastructure", systemImage: "desktopcomputer").font(.title2)
-                Spacer()
-                Button("Overview") { section = .overview }
-                Button("Drives") { section = .drives }
-                Button("Search Sietch") { section = .catalog }
-                Button("Incidents") {
-                    refreshMaintenanceStatus()
-                    section = .incidents
-                }
-                Button("Diagnostics") { diagnosticReport = makeDiagnosticReport() }
-                Button("Refresh") {
-                    monitor.refresh()
-                    refreshMaintenanceStatus()
-                }.disabled(monitor.busy)
-                if monitor.busy { Button("Stop") { monitor.stop() } }
-            }
-            switch section {
-            case .overview: overview
-            case .drives: drives
-            case .catalog: catalog
-            case .incidents: incidentCenter
-            }
+@MainActor
+final class InfrastructureIncidentMonitor: ObservableObject {
+    private let monitor: StorageMonitor
+    private let darkmesh: DarkmeshStatusMonitor
+    private let transfers: TransfersMonitor
+    private let catalogSources: [StorageConfiguration.Catalog]
+    private var subscriptions = Set<AnyCancellable>()
+    private var catalogReadInProgress = false
+    @Published fileprivate private(set) var maintenanceAssessments: [CatalogMaintenanceReport.Assessment] = []
+    @Published fileprivate private(set) var incidents: [InfrastructureIncident] = []
+
+    init(monitor: StorageMonitor, darkmesh: DarkmeshStatusMonitor, transfers: TransfersMonitor) {
+        self.monitor = monitor
+        self.darkmesh = darkmesh
+        self.transfers = transfers
+        self.catalogSources = StorageConfiguration.load().catalogs ?? []
+        if let data = UserDefaults.standard.data(forKey: "infrastructureIncidentHistory"), data.count <= 256 * 1024 {
+            incidents = (try? JSONDecoder().decode([InfrastructureIncident].self, from: data)) ?? []
         }
-        .padding(20).frame(minWidth: 720, minHeight: 480)
-        .sheet(isPresented: Binding(
-            get: { diagnosticReport != nil },
-            set: { if !$0 { diagnosticReport = nil } }
-        )) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Infrastructure diagnostics").font(.headline)
-                ScrollView {
-                    Text(diagnosticReport ?? "")
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Button("Done") { diagnosticReport = nil }
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(20)
-            .frame(minWidth: 560, minHeight: 380)
-        }
-        .onAppear {
-            monitor.refresh(includePeers: false)
+
+        // Published properties emit before they are set. Observe on the next
+        // main-queue turn so each episode uses the committed monitor snapshot.
+        Publishers.Merge3(
+            darkmesh.$status.map { _ in () },
+            transfers.$lastRefreshAt.map { _ in () },
+            monitor.$machines.map { _ in () }
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in self?.recordCurrentIncidents() }
+        .store(in: &subscriptions)
+
+        if catalogSources.contains(where: { $0.kind == "offlineCatalog" && $0.maintenanceJobID != nil }) {
+            Timer.publish(every: 60, tolerance: 5, on: .main, in: .common)
+                .autoconnect()
+                .sink { [weak self] _ in self?.refreshMaintenanceStatus() }
+                .store(in: &subscriptions)
             refreshMaintenanceStatus()
-            recordIncidents(incidentObservations)
         }
-        .onChange(of: incidentObservations) { recordIncidents($0) }
-        .onDisappear { monitor.stop(); search.invalidate() }
     }
 
-    private func refreshMaintenanceStatus() {
-        maintenanceAssessments = CatalogMaintenanceReport.assessments(for: search.sources)
-    }
-
-    private var maintenanceIssue: CatalogMaintenanceReport.Issue? {
-        maintenanceAssessments.first { $0.sourceID == search.selected }?.issue
+    func refreshMaintenanceStatus() {
+        guard !catalogReadInProgress,
+              catalogSources.contains(where: { $0.kind == "offlineCatalog" && $0.maintenanceJobID != nil }) else { return }
+        catalogReadInProgress = true
+        let sources = catalogSources
+        Task { [weak self] in
+            let assessments = await Task.detached(priority: .utility) {
+                CatalogMaintenanceReport.assessments(for: sources)
+            }.value
+            guard let self else { return }
+            self.catalogReadInProgress = false
+            self.maintenanceAssessments = assessments
+            self.recordCurrentIncidents()
+        }
     }
 
     private var incidentObservations: [InfrastructureIncidentObservation] {
@@ -991,17 +974,12 @@ struct StorageStatusWindow: View {
         return observations
     }
 
-    private var incidents: [InfrastructureIncident] {
-        guard incidentHistory.count <= 256 * 1024 else { return [] }
-        return (try? JSONDecoder().decode([InfrastructureIncident].self, from: incidentHistory)) ?? []
-    }
-
-    private func recordIncidents(_ observations: [InfrastructureIncidentObservation]) {
+    private func recordCurrentIncidents() {
         var history = incidents
         var changed = false
         let now = Date()
         var active = history.filter { $0.resolvedAt == nil }.count
-        for observation in observations {
+        for observation in incidentObservations {
             let evidenceTime = observation.freshnessAt ?? observation.observedAt
             guard (0...observation.maximumAge).contains(now.timeIntervalSince(evidenceTime)) else { continue }
             if let index = history.firstIndex(where: { $0.key == observation.key && $0.resolvedAt == nil }) {
@@ -1027,20 +1005,90 @@ struct StorageStatusWindow: View {
         let resolved = history.filter { $0.resolvedAt != nil }.sorted {
             ($0.resolvedAt ?? .distantPast) > ($1.resolvedAt ?? .distantPast)
         }
-        if let data = try? JSONEncoder().encode(active + Array(resolved.prefix(64))), data.count <= 256 * 1024 {
-            incidentHistory = data
+        let retained = active + Array(resolved.prefix(64))
+        if let data = try? JSONEncoder().encode(retained), data.count <= 256 * 1024 {
+            UserDefaults.standard.set(data, forKey: "infrastructureIncidentHistory")
+            incidents = retained
         }
     }
 
-    private func acknowledgeIncident(_ id: UUID) {
+    fileprivate func acknowledgeIncident(_ id: UUID) {
         var history = incidents
         guard let index = history.firstIndex(where: { $0.id == id && $0.acknowledgedAt == nil }) else { return }
         history[index].acknowledgedAt = Date()
         saveIncidents(history)
     }
+}
+
+struct StorageStatusWindow: View {
+    @ObservedObject var monitor: StorageMonitor
+    @ObservedObject var darkmesh: DarkmeshStatusMonitor
+    @ObservedObject var transfers: TransfersMonitor
+    @ObservedObject var versions: VersionMonitor
+    @ObservedObject var incidentMonitor: InfrastructureIncidentMonitor
+    @StateObject private var search = CatalogSearchModel()
+    private enum SectionName { case overview, drives, catalog, incidents }
+    @State private var section: SectionName = .overview
+    @State private var diagnosticReport: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Infrastructure", systemImage: "desktopcomputer").font(.title2)
+                Spacer()
+                Button("Overview") { section = .overview }
+                Button("Drives") { section = .drives }
+                Button("Search Sietch") { section = .catalog }
+                Button("Incidents") {
+                    incidentMonitor.refreshMaintenanceStatus()
+                    section = .incidents
+                }
+                Button("Diagnostics") { diagnosticReport = makeDiagnosticReport() }
+                Button("Refresh") {
+                    monitor.refresh()
+                    incidentMonitor.refreshMaintenanceStatus()
+                }.disabled(monitor.busy)
+                if monitor.busy { Button("Stop") { monitor.stop() } }
+            }
+            switch section {
+            case .overview: overview
+            case .drives: drives
+            case .catalog: catalog
+            case .incidents: incidentCenter
+            }
+        }
+        .padding(20).frame(minWidth: 720, minHeight: 480)
+        .sheet(isPresented: Binding(
+            get: { diagnosticReport != nil },
+            set: { if !$0 { diagnosticReport = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Infrastructure diagnostics").font(.headline)
+                ScrollView {
+                    Text(diagnosticReport ?? "")
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("Done") { diagnosticReport = nil }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(20)
+            .frame(minWidth: 560, minHeight: 380)
+        }
+        .onAppear {
+            monitor.refresh(includePeers: false)
+            incidentMonitor.refreshMaintenanceStatus()
+        }
+        .onDisappear { monitor.stop(); search.invalidate() }
+    }
+
+    private var maintenanceIssue: CatalogMaintenanceReport.Issue? {
+        incidentMonitor.maintenanceAssessments.first { $0.sourceID == search.selected }?.issue
+    }
 
     private var incidentCenter: some View {
-        let history = incidents
+        let history = incidentMonitor.incidents
         return List {
             Section("Open incidents") {
                 if !history.contains(where: { $0.resolvedAt == nil }) { Text("No open incidents recorded") }
@@ -1052,7 +1100,7 @@ struct StorageStatusWindow: View {
                         if let acknowledged = incident.acknowledgedAt {
                             Text("Acknowledged \(acknowledged.formatted())").foregroundStyle(.secondary)
                         } else {
-                            Button("Acknowledge") { acknowledgeIncident(incident.id) }
+                            Button("Acknowledge") { incidentMonitor.acknowledgeIncident(incident.id) }
                         }
                     }
                 }
@@ -1318,12 +1366,10 @@ struct StorageStatusWindow: View {
                 }
             }
         }
-        .onAppear { refreshMaintenanceStatus() }
         .onChange(of: search.selected) { _ in
             search.mode = "Name / path"
             search.copyFilter = .all
             search.invalidate()
-            refreshMaintenanceStatus()
         }
         .onChange(of: search.mode) { _ in search.invalidate() }
         .onChange(of: search.copyFilter) { _ in search.invalidate() }

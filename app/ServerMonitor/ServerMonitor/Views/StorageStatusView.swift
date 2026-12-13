@@ -8,6 +8,7 @@ struct StorageConfiguration: Decodable {
     struct Host: Decodable { let address: String; let ssh: String }
     struct Catalog: Decodable, Identifiable {
         struct RootLabel: Decodable { let machine: String; let drive: String }
+        struct DeviceBinding: Decodable { let origin: UUID; let root: UUID; let physicalDevice: UUID }
         var id: String { name }
         let name: String
         let kind: String
@@ -15,6 +16,7 @@ struct StorageConfiguration: Decodable {
         let ssh: String?
         let sqlite: String?
         var roots: [String: RootLabel]? = nil
+        var physicalDevices: [DeviceBinding]? = nil
         var maintenanceJobID: String? = nil
         var maintenanceStatusPath: String? = nil
     }
@@ -214,6 +216,9 @@ struct CatalogHit: Codable, Identifiable {
     let date: String
     var verifiedAt: String? = nil
     var exchangedAt: String? = nil
+    var knownLocations: Int? = nil
+    var knownPhysicalDevices: Int? = nil
+    var locationsWithoutDeviceIdentity: Int? = nil
 }
 
 struct CatalogPage: Encodable {
@@ -276,6 +281,7 @@ enum CatalogReader {
         func sql(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "''") + "'" }
         let statement: String
         var indexedStatement: String?
+        var deviceBindings = ""
         if source.kind == "offlineCatalog" {
             guard source.ssh == nil else { throw failure("Offline catalogs must be local") }
             let predicate = mode == "Hash"
@@ -289,13 +295,38 @@ enum CatalogReader {
             }
             let machine = label({ $0.machine }, fallback: "l.origin")
             let drive = label({ $0.drive }, fallback: "l.root")
+            let bindings = source.physicalDevices ?? []
+            guard bindings.count <= 256 else { throw failure("Too many physical device mappings.") }
+            var devices: [String: UUID] = [:]
+            for binding in bindings {
+                let key = "\(binding.origin.uuidString.lowercased())/\(binding.root.uuidString.lowercased())"
+                if let existing = devices[key], existing != binding.physicalDevice {
+                    throw failure("An offline catalog root has conflicting physical device mappings.")
+                }
+                devices[key] = binding.physicalDevice
+            }
+            deviceBindings = devices.sorted { $0.key < $1.key }.map { key, device in
+                let scope = key.split(separator: "/").map(String.init)
+                return "(\(sql(scope[0])),\(sql(scope[1])),\(sql(device.uuidString.lowercased())))"
+            }.joined(separator: ",")
+            let deviceRows = deviceBindings.isEmpty ? "SELECT NULL,NULL,NULL WHERE 0" : "VALUES " + deviceBindings
             func offlineStatement(_ filter: String) -> String {
                 """
-                WITH page AS (
+                WITH device_roots(origin,root,device) AS (\(deviceRows)),
+                page AS (
                 SELECT l.rowid AS id, substr(l.path,1,4096) AS path, \(machine) AS machine, \(drive) AS drive,
                        l.size, l.sha256 AS cid, r.observed_at AS date, l.verified_at AS verifiedAt, r.exchanged_at AS exchangedAt
                 FROM offline_locations l JOIN offline_roots r ON r.origin=l.origin AND r.root=l.root
                 WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(filter) ORDER BY l.rowid LIMIT 51
+                ),
+                content AS (SELECT DISTINCT cid FROM page),
+                copy_totals AS (
+                    SELECT content.cid, count(*) AS knownLocations, count(DISTINCT d.device) AS knownPhysicalDevices,
+                           count(*) - count(d.device) AS locationsWithoutDeviceIdentity
+                    FROM content CROSS JOIN offline_locations m ON m.sha256=content.cid
+                    JOIN offline_roots r ON r.origin=m.origin AND r.root=m.root AND r.withdrawn=0
+                    LEFT JOIN device_roots d ON d.origin=lower(m.origin) AND d.root=lower(m.root)
+                    GROUP BY content.cid
                 )
                 SELECT json_array(
                     (SELECT schema_version FROM pragma_schema_version),
@@ -303,8 +334,12 @@ enum CatalogReader {
                      FROM (SELECT origin,root,revision,digest,withdrawn FROM offline_roots ORDER BY origin,root))
                 ) AS revision,
                 (SELECT json_group_array(json_object('id',id,'path',path,'machine',machine,'drive',drive,
-                    'size',size,'cid',cid,'date',date,'verifiedAt',verifiedAt,'exchangedAt',exchangedAt))
-                 FROM (SELECT * FROM page ORDER BY id)) AS hits;
+                    'size',size,'cid',cid,'date',date,'verifiedAt',verifiedAt,'exchangedAt',exchangedAt,
+                    'knownLocations',knownLocations,'knownPhysicalDevices',knownPhysicalDevices,
+                    'locationsWithoutDeviceIdentity',locationsWithoutDeviceIdentity))
+                 FROM (SELECT page.*, copy_totals.knownLocations, copy_totals.knownPhysicalDevices,
+                              copy_totals.locationsWithoutDeviceIdentity
+                       FROM page JOIN copy_totals USING (cid) ORDER BY id)) AS hits;
                 """
             }
             statement = offlineStatement(predicate)
@@ -354,7 +389,7 @@ enum CatalogReader {
             guard let result = try decoder.decode([OfflinePage].self, from: run.data).first else {
                 throw failure("Catalog revision was unavailable.")
             }
-            let identity = try JSONEncoder().encode([source.path, query, mode, result.revision])
+            let identity = try JSONEncoder().encode([source.path, query, mode, deviceBindings, result.revision])
             let token = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
             if let expectedRevision, expectedRevision != token {
                 throw failure("The catalog changed. Start the search again.")
@@ -575,6 +610,11 @@ struct StorageStatusWindow: View {
                                     VStack(alignment: .leading) {
                                         Text((first.path as NSString).lastPathComponent)
                                         Text(hash).font(.caption2).textSelection(.enabled)
+                                        if let count = first.knownLocations, let devices = first.knownPhysicalDevices,
+                                           let unknown = first.locationsWithoutDeviceIdentity {
+                                            Text("\(count) catalog locations · \(devices) identified physical devices · \(unknown) locations with unknown device")
+                                                .font(.caption2).foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
                             }

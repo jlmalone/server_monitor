@@ -396,6 +396,12 @@ private topology belong in tracked configuration.
   exact Infrastructure Agent ID. With a custom supervisor status file, also
   set `maintenanceStatusPath` to its absolute local path. The view reads status
   when opened, when changing catalogs, and on Refresh.
+  An optional `physicalDevices` array maps `origin` and `root` UUIDs to an
+  operator-assigned `physicalDevice` UUID. Give all roots on the same physical
+  drive the same device UUID, including roots with different mount paths or
+  display names. Search counts distinct identified devices across the published
+  locations for each digest, and shows unmapped locations separately. These
+  counts describe catalog observations and carry no current availability claim.
 - `sqliteCatalog`: CHOAM's existing Sietch catalog index (`files`, `files_fts`,
   `catalog_sources`). Name/path uses an FTS phrase. CID and Hash use exact matches.
   Search spans every machine/drive already in this index.

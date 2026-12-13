@@ -418,12 +418,14 @@ git. Treat them like `.env`: local, private, and never staged. The repo's
 
 The menu shows filesystem-available bytes for the current home drive, refreshed
 when opened and once per minute. **Storage Status** opens a machine → mounted
-filesystem hierarchy. Local `df -Pk` and Tailscale peer discovery run only on
-window open or explicit Refresh. Up to 32 peers per refresh may receive one
-non-interactive, known-host-only SSH `df -Pk` query, sequentially, with a
-10-second deadline each. Unsupported, inaccessible and offline peers remain
-visible without invented capacity. APFS volumes can share capacity; do not sum
-rows as independent physical disks. Unmounted drives cannot be measured.
+filesystem hierarchy. Opening it runs local `df -Pk`. Explicit refreshes
+contact configured peers only, with one known-host-only SSH query per peer,
+at most 32 peers per refresh and a shared time budget. Each peer also has an
+individual refresh. The last successful readings and refresh position are
+cached under the private `StorageCache` directory in Server Monitor's
+Application Support folder. Cached readings show their original observation
+age and are reused only for the same configured target. APFS volumes can share
+capacity; do not sum rows as independent physical disks.
 
 Optional private configuration: `~/.config/server-monitor/storage.json`, based on
 [`config/storage.example.json`](config/storage.example.json). `hosts` maps peer

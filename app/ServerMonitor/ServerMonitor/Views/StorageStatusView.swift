@@ -112,7 +112,7 @@ private struct CatalogMaintenanceReport: Decodable {
     }
 }
 
-struct StorageDrive: Identifiable {
+struct StorageDrive: Identifiable, Codable {
     var id: String { device + mount }
     let device: String
     let mount: String
@@ -123,12 +123,76 @@ struct StorageDrive: Identifiable {
     }
 }
 
-struct StorageMachine: Identifiable {
+struct StorageMachine: Identifiable, Codable {
     let id: String
     let name: String
     var state: String
     var drives: [StorageDrive] = []
     var observed: Date?
+}
+
+private struct StorageObservationCache: Codable {
+    private let schema: Int
+    let machines: [StorageMachine]
+    let nextPeerAddress: String?
+    private static let limit = 256 * 1024
+    private static let directory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/ServerMonitor/StorageCache", isDirectory: true)
+    private static let file = directory.appendingPathComponent("observations.json")
+
+    static func restore() -> Self? {
+        guard privateDirectory(), let data = readData(),
+              let saved = try? JSONDecoder().decode(Self.self, from: data), saved.schema == 1 else { return nil }
+        let now = Date()
+        var seen = Set<String>()
+        let rows = saved.machines.compactMap { row -> StorageMachine? in
+            guard let observed = row.observed, observed <= now, !row.drives.isEmpty,
+                  row.drives.allSatisfy({ $0.total > 0 && $0.free >= 0 && $0.free <= $0.total }),
+                  seen.insert(row.id).inserted else { return nil }
+            var cached = row
+            cached.state = "Showing last reading"
+            return cached
+        }
+        return Self(schema: 1, machines: rows, nextPeerAddress: saved.nextPeerAddress)
+    }
+
+    static func save(machines: [StorageMachine], nextPeerAddress: String?) {
+        let rows = machines.filter { $0.observed != nil && !$0.drives.isEmpty }.map { row in
+            var cached = row
+            cached.state = "Showing last reading"
+            return cached
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(Self(schema: 1, machines: rows, nextPeerAddress: nextPeerAddress)),
+              data.count <= limit else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            guard privateDirectory() else { return }
+            if readData() == data { return }
+            try data.write(to: file, options: .atomic)
+        } catch { return }
+    }
+
+    private static func privateDirectory() -> Bool {
+        var info = stat()
+        return lstat(directory.path, &info) == 0 &&
+            (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) &&
+            info.st_uid == getuid() && (info.st_mode & 0o077) == 0
+    }
+
+    private static func readData() -> Data? {
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_size <= off_t(limit), let data = try? handle.read(upToCount: limit + 1),
+              data.count <= limit else { return nil }
+        return data
+    }
 }
 
 /// Only explicit refreshes contact peers. The menu reads local filesystem metadata only.
@@ -143,6 +207,12 @@ final class StorageMonitor: ObservableObject {
     private var nextPeerAddress: String?
 
     init() {
+        if let cached = StorageObservationCache.restore() {
+            let hosts = Self.configuredHosts()
+            let targets = Dictionary(uniqueKeysWithValues: hosts.map { ("host:\($0.address)", $0.ssh) })
+            machines = cached.machines.filter { $0.id == "local" || targets[$0.id] == $0.name }
+            nextPeerAddress = cached.nextPeerAddress
+        }
         refreshLocal()
         timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.refreshLocal() }
     }
@@ -160,11 +230,7 @@ final class StorageMonitor: ObservableObject {
         refreshLocal()
         busy = true
         message = "Reading mounted drives…"
-        let config = StorageConfiguration.load()
-        var addresses = Set<String>()
-        let configured = (config.hosts ?? []).filter {
-            !$0.address.isEmpty && !$0.ssh.isEmpty && addresses.insert($0.address).inserted
-        }
+        let configured = Self.configuredHosts()
         let configuredTargets = Dictionary(uniqueKeysWithValues: configured.map { ("host:\($0.address)", $0.ssh) })
         let cached = machines.filter { $0.id == "local" || configuredTargets[$0.id] == $0.name }
         var rowsAtStart = cached
@@ -222,6 +288,13 @@ final class StorageMonitor: ObservableObject {
             )
         }
     }
+
+    private static func configuredHosts() -> [StorageConfiguration.Host] {
+        var addresses = Set<String>()
+        return (StorageConfiguration.load().hosts ?? []).filter {
+            !$0.address.isEmpty && !$0.ssh.isEmpty && addresses.insert($0.address).inserted
+        }
+    }
     private func publish(_ rows: [StorageMachine]) {
         guard refreshTask?.isCancelled == false else { return }
         machines = rows
@@ -230,6 +303,7 @@ final class StorageMonitor: ObservableObject {
         cancelled: Bool, budgetReached: Bool, peerUnavailable: Bool, advancesPeerCursor: Bool, nextAddress: String?
     ) {
         if advancesPeerCursor { nextPeerAddress = nextAddress }
+        StorageObservationCache.save(machines: machines, nextPeerAddress: nextPeerAddress)
         if !cancelled {
             if peerUnavailable {
                 message = "This machine is no longer configured for storage refresh."

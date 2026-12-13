@@ -1480,7 +1480,7 @@ struct StorageStatusWindow: View {
             lines.append("Recovery verdict \(status.verdict)")
             let supervisor = status.servicesOk.map { $0 ? "healthy" : "degraded" } ?? "unknown"
             lines.append("Infrastructure supervisor \(supervisor)")
-            let containment = status.vpnTransferClientBlocked.map { $0 ? "confirmed blocking" : "confirmed clear" }
+            let containment = darkmesh.vpnTransferClientBlocked.map { $0 ? "confirmed blocking" : "confirmed clear" }
             lines.append("Transfer containment \(containment ?? "unverified")")
         } else {
             lines.append(darkmesh.staleReason ?? darkmesh.schemaError ?? "Current network observation unavailable")
@@ -1593,7 +1593,7 @@ struct StorageStatusWindow: View {
                     overviewRow("Internet", status.internetOk ? "Available" : "Unavailable")
                     overviewRow("Selected posture", status.postureProfile ?? "Unknown")
                     overviewRow("Infrastructure supervisor", status.servicesHealthy ? "Healthy" : "Degraded")
-                    let containment = status.vpnTransferClientBlocked.map {
+                    let containment = darkmesh.vpnTransferClientBlocked.map {
                         $0 ? "Confirmed blocking" : "Confirmed clear"
                     } ?? "Unverified"
                     overviewRow("Transfer containment", containment)

@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -24,11 +26,18 @@ final class DarkmeshStatusMonitor: ObservableObject {
     private let statusFileURL = URL(fileURLWithPath: "/tmp/darkmesh-status.json")
     private let pollInterval: TimeInterval
     private let maximumStatusAge: TimeInterval
+    private var currentPolicyGeneration: String?
     private var timer: Timer?
     private let decoder: JSONDecoder = {
         let d = JSONDecoder()
         return d
     }()
+
+    var vpnTransferClientBlocked: Bool? {
+        guard let currentPolicyGeneration, let status,
+              status.pf?.policyGeneration == currentPolicyGeneration else { return nil }
+        return status.vpnTransferClientBlocked
+    }
 
     init(pollInterval: TimeInterval = 5, maximumStatusAge: TimeInterval = 60) {
         self.pollInterval = pollInterval
@@ -102,6 +111,7 @@ final class DarkmeshStatusMonitor: ObservableObject {
                 staleReason = "status is stale (\(age)s old; limit \(Int(effectiveMaximumAge))s)"
                 return
             }
+            currentPolicyGeneration = decoded.pf?.policyGeneration == nil ? nil : Self.readPolicyGeneration()
             status = decoded
         } catch {
             status = nil
@@ -109,6 +119,26 @@ final class DarkmeshStatusMonitor: ObservableObject {
         }
     }
 
+    private static func readPolicyGeneration() -> String? {
+        let path = ProcessInfo.processInfo.environment["DARKMESH_ENFORCED_POSTURE_FILE"]
+            ?? (NSHomeDirectory() as NSString).appendingPathComponent(".config/darkmesh/posture-enforced.json")
+        guard path.hasPrefix("/") else { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return errno == ENOENT ? "unselected" : nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let limit = 16 * 1024
+        var opened = stat()
+        var current = stat()
+        guard fstat(fd, &opened) == 0, (opened.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              opened.st_size > 0, opened.st_size <= off_t(limit),
+              let data = try? handle.read(upToCount: limit + 1), data.count == Int(opened.st_size),
+              lstat(path, &current) == 0, current.st_dev == opened.st_dev, current.st_ino == opened.st_ino,
+              current.st_size == opened.st_size,
+              current.st_ctimespec.tv_sec == opened.st_ctimespec.tv_sec,
+              current.st_ctimespec.tv_nsec == opened.st_ctimespec.tv_nsec else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 // MARK: - Protection integrity

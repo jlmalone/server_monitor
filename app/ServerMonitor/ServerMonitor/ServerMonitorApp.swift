@@ -355,7 +355,7 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
                 let queue = transfers.queueFailed > 0 && transfers.queueRunning > 0
                     ? " Transfers: \(transfers.headline); failed entries need review."
                     : ""
-                let gate = status?.vpnTransferClientBlocked.map {
+                let gate = darkmesh.vpnTransferClientBlocked.map {
                     $0 ? "Transfer block confirmed." : "Transfer block cleared."
                 } ?? "Transfer enforcement unverified."
                 return StatusPresentation(color: .systemGreen, description: "Services healthy. \(posture) \(connectivity). \(gate)\(queue)")

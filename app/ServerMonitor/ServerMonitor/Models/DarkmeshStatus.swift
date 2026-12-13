@@ -99,6 +99,7 @@ struct DarkmeshStatus: Codable, Equatable {
         let healthcheckValidated: Bool?
         let evidenceReason: String?
         let operationSucceeded: Bool?
+        var policyGeneration: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case pfEnabled         = "pf_enabled"
@@ -110,6 +111,7 @@ struct DarkmeshStatus: Codable, Equatable {
             case healthcheckValidated = "healthcheck_validated"
             case evidenceReason    = "evidence_reason"
             case operationSucceeded = "operation_succeeded"
+            case policyGeneration   = "policy_generation"
         }
 
         static func isFresh(_ checkedAt: String?, now: Date = Date()) -> Bool {

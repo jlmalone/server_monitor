@@ -49,6 +49,7 @@ private struct PackagedVersions: Decodable {
         let version: String
         let sourceCommit: String
         let artifactSha256: String
+        let artifactBytes: Int64?
         let statusSchemasPublished: [Int]?
         let darkmeshStatusSchemasAccepted: [Int]?
         let previousPackage: PreviousPackage?
@@ -82,7 +83,8 @@ private struct PackagedVersions: Decodable {
               manifest.components.values.allSatisfy({
                   !$0.version.isEmpty &&
                   $0.sourceCommit.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil &&
-                  $0.artifactSha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+                  $0.artifactSha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil &&
+                  ($0.artifactBytes.map { $0 > 0 } ?? true)
               }) else { return nil }
         return manifest
     }
@@ -161,6 +163,7 @@ private struct ObservedRelease: Decodable {
     let version: String
     let sourceCommit: String?
     let artifactSha256: String?
+    var artifactBytes: Int64? = nil
     var statusSchemasPublished: [Int]? = nil
     var darkmeshStatusSchemasAccepted: [Int]? = nil
 
@@ -168,6 +171,7 @@ private struct ObservedRelease: Decodable {
         schema == 1 && !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (sourceCommit.map { $0.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil } ?? true)
             && (artifactSha256.map { $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil } ?? true)
+            && (artifactBytes.map { $0 > 0 } ?? true)
     }
 }
 
@@ -195,6 +199,7 @@ struct ReleaseIdentityComparison {
     enum Result: String { case matches, differs, unknown }
     let source: Result
     let artifact: Result
+    let artifactSizeDiffers: Bool
 
     fileprivate init(observed: ObservedRelease?, packaged: PackagedVersions.Component?) {
         func compare(_ observed: String?, _ expected: String?) -> Result {
@@ -202,7 +207,12 @@ struct ReleaseIdentityComparison {
             return observed == expected ? .matches : .differs
         }
         source = compare(observed?.sourceCommit, packaged?.sourceCommit)
-        artifact = compare(observed?.artifactSha256, packaged?.artifactSha256)
+        if let observedBytes = observed?.artifactBytes, let expectedBytes = packaged?.artifactBytes {
+            artifactSizeDiffers = observedBytes != expectedBytes
+        } else {
+            artifactSizeDiffers = false
+        }
+        artifact = artifactSizeDiffers ? .differs : compare(observed?.artifactSha256, packaged?.artifactSha256)
     }
 }
 

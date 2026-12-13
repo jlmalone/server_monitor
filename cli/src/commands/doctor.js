@@ -51,7 +51,8 @@ function lastReport(path, now, dateField, maximumSeconds, validate) {
   if (age < 0 || age > maximum * 1000 || !fresh(value[dateField], now, maximum)) {
     return { state: 'unverified-freshness', observedAt: value[dateField] ?? null };
   }
-  return { state: 'current', observedAt: value[dateField], value };
+  const validUntil = new Date(Math.min(Date.parse(value[dateField]), modifiedAt) + maximum * 1000).toISOString();
+  return { state: 'current', observedAt: value[dateField], validUntil, value };
 }
 
 function network(now) {
@@ -67,10 +68,16 @@ function network(now) {
     pf.pf_kill_requested === pf.pf_kill_active && fresh(pf.checked_at, now, 120);
   return {
     ...evidence,
+    machineId: value.schema === 5 ? value.machine_id.toLowerCase() : null,
     internetAvailable: value.internet_ok,
     posture: value.posture_profile ?? null,
     supervisorHealthy: typeof value.services_ok === 'boolean' ? value.services_ok : null,
     containment: confirmed ? (pf.pf_kill_active ? 'confirmed-blocking' : 'confirmed-clear') : 'unverified',
+    containmentObservedAt: confirmed ? pf.checked_at : null,
+    containmentValidUntil: confirmed
+      ? new Date(Math.min(Date.parse(evidence.validUntil), Date.parse(pf.checked_at) + 120_000)).toISOString() : null,
+    containmentPolicyDigest: confirmed && typeof pf.policy_generation === 'string' && /^[0-9a-f]{64}$/.test(pf.policy_generation)
+      ? pf.policy_generation : null,
   };
 }
 
@@ -202,6 +209,7 @@ function releases(path) {
     packagedStatusCompatibility: listsKnown ? published.every(schema => accepted.includes(schema)) : null,
     darkmeshPostureStateFormat: components.darkmesh?.postureStateFormat ?? null,
     previousDarkmeshPostureStateFormat: components.darkmesh?.previousPackage?.postureStateFormat ?? null,
+    componentRevisions: Object.fromEntries(Object.entries(components).map(([id, component]) => [id, component.sourceCommit])),
   };
 }
 
@@ -266,6 +274,70 @@ function releasePreflight(agent, transfers, catalog, release, posture) {
   };
 }
 
+function evidenceContract(now, networkReport, agent, transfers, storageReport, release) {
+  const observation = (component, type, fields = {}) => ({
+    component, type, machineId: null, observedAt: null, validUntil: null,
+    sourceRevision: null, policyGeneration: null, failureReason: null, state: 'unknown', value: null,
+    ...fields,
+  });
+  const current = report => ({
+    observedAt: typeof report.observedAt === 'string' && timestamp.test(report.observedAt) &&
+      Date.parse(report.observedAt) <= now ? report.observedAt : null,
+    validUntil: report.validUntil ?? null,
+    state: report.state === 'current' ? 'observed' : 'unknown',
+    failureReason: report.state === 'current' ? null : report.state,
+  });
+  const networkEvidence = current(networkReport);
+  const containmentObserved = Boolean(networkReport.containmentObservedAt);
+  const observations = [
+    observation('darkmesh', 'internet-availability', {
+      ...networkEvidence, machineId: networkReport.machineId ?? null, value: networkReport.internetAvailable ?? null,
+    }),
+    observation('darkmesh', 'transfer-containment', {
+      machineId: networkReport.machineId ?? null,
+      observedAt: networkReport.containmentObservedAt ?? null,
+      validUntil: networkReport.containmentValidUntil ?? null,
+      policyGeneration: networkReport.containmentPolicyDigest ? {
+        kind: 'configuration-sha256', value: networkReport.containmentPolicyDigest,
+      } : null,
+      state: containmentObserved ? 'observed' : 'unknown',
+      failureReason: containmentObserved ? null : networkEvidence.failureReason ?? 'containment-unverified',
+      value: containmentObserved ? networkReport.containment : null,
+    }),
+    observation('infrastructure-agent', 'scheduled-work', {
+      ...current(agent), value: agent.jobs ? {
+        jobs: agent.jobs, removedJobHolds: agent.removedJobHolds,
+      } : null,
+    }),
+  ];
+  for (const queue of transfers.sources ?? []) {
+    observations.push(observation('configured-transfer-source', 'queue-counts', {
+      ...current(queue), label: queue.label, value: queue.counts,
+    }));
+  }
+  for (const machine of storageReport.machines ?? []) {
+    observations.push(observation('server-monitor', 'mounted-filesystem-counts', {
+      machineId: machine.machineID?.toLowerCase() ?? null, observedAt: machine.observedAt, state: 'historical',
+      value: { mountedFilesystems: machine.mountedFilesystems, lowSpaceFilesystems: machine.lowSpaceFilesystems },
+    }));
+  }
+  for (const index of storageReport.catalogIndexes ?? []) {
+    for (const root of index.roots) {
+      observations.push(observation('sietch-via-choam', 'published-catalog-root', {
+        originId: root.origin.toLowerCase(), rootId: root.root.toLowerCase(),
+        observedAt: root.observedAt, sourceRevision: { kind: 'catalog-revision', value: root.revision },
+        state: 'historical', value: { withdrawn: root.withdrawn, exchangedAt: root.exchangedAt },
+      }));
+    }
+  }
+  for (const [component, revision] of Object.entries(release.componentRevisions ?? {})) {
+    observations.push(observation(component, 'packaged-release', {
+      sourceRevision: { kind: 'git-commit', value: revision }, state: 'declared',
+    }));
+  }
+  return { schema: 1, observations };
+}
+
 export function doctorCommand() {
   const now = Date.now();
   const home = homedir();
@@ -275,15 +347,18 @@ export function doctorCommand() {
   const transfers = queues(join(config, 'transfers.json'), home, now);
   const catalog = catalogs(join(config, 'storage.json'), agent);
   const release = releases(join(config, 'versions.json'));
+  const networkReport = network(now);
+  const storageReport = storage(join(support, 'StorageCache', 'observations.json'), now);
   console.log(JSON.stringify({
     schema: 1,
     capturedAt: new Date(now).toISOString(),
-    network: network(now),
+    network: networkReport,
     supervisor: agent,
     transfers,
-    storage: storage(join(support, 'StorageCache', 'observations.json'), now),
+    storage: storageReport,
     catalogs: catalog,
     releases: release,
+    evidence: evidenceContract(now, networkReport, agent, transfers, storageReport, release),
     releasePreflight: releasePreflight(agent, transfers, catalog, release, postureFiles(home)),
   }, null, 2));
 }

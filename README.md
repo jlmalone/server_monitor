@@ -199,6 +199,8 @@ next page.
 local queue snapshots, and packaged release declarations. It launches no
 probes or configured commands. Missing or stale status remains visible, and
 packaged compatibility is reported separately from running software.
+The structured evidence fields and identity scopes are documented in the
+[Infrastructure evidence contract](docs/INFRASTRUCTURE_EVIDENCE.md).
 The release preflight reports observed upgrade and Darkmesh rollback blockers,
 including active transfers, unresolved runs, interrupted posture application,
 and an atomic posture document paired with a legacy split-format package.

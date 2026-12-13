@@ -350,11 +350,10 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
         if status?.verdict == "GO" {
             switch monitor.overallStatus {
             case .running:
-                let transfer = status?.vpnTransferClientBlocked == true ? " Transfer client is safely blocked by PF." : ""
                 let queue = transfers.queueFailed > 0 && transfers.queueRunning > 0
                     ? " Transfers: \(transfers.headline); failed entries need review."
                     : ""
-                return StatusPresentation(color: .systemGreen, description: "Server Monitor healthy. \(posture) \(connectivity).\(transfer)\(queue)")
+                return StatusPresentation(color: .systemGreen, description: "Server Monitor healthy. \(posture) \(connectivity).\(queue)")
             case .stopped: return StatusPresentation(color: .systemRed, description: "Server Monitor failed. \(posture) A required service is stopped.")
             case .checking: return StatusPresentation(color: .systemOrange, description: "Server Monitor checking. \(posture) \(connectivity).")
             case .unknown: return StatusPresentation(color: .systemGray, description: "Server Monitor unavailable. \(posture) Service state is unknown.")

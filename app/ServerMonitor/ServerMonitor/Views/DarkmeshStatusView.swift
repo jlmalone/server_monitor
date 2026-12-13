@@ -81,15 +81,7 @@ struct DarkmeshStatusView: View {
             if let servicesOK = s.servicesOk {
                 probeRow("Supervisor", value: servicesOK ? "healthy" : "degraded", ok: servicesOK)
             }
-            if let transferBlocked = s.vpnTransferClientBlocked {
-                probeRow("Transfer gate", value: transferBlocked ? "blocking traffic" : "clear",
-                         ok: transferBlocked ? nil : true)
-                if transferBlocked {
-                    Text("Transfer traffic is blocked until recovery checks pass. The VPN may still be connected.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-            }
+            probeRow("Transfer gate", value: "Enforcement unverified", ok: nil)
             if s.crdRequired == true {
                 probeRow("Remote access", value: s.crdOk == true ? "reachable" : (s.crdReason ?? "unreachable"),
                          ok: s.crdOk == true)

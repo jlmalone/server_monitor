@@ -21,6 +21,17 @@ private struct ScheduledJobConfig: Decodable, Equatable {
     let openFileLimit: UInt64?
     let requiresCompletionReceipt: Bool?
     let scheduledSlotCost: Int?
+    let completionScope: ScheduledCompletionScope?
+
+    var effectiveCompletionScope: ScheduledCompletionScope {
+        completionScope ?? (requiresCompletionReceipt == true ? .receipt : .legacyLocalGroup)
+    }
+}
+
+private enum ScheduledCompletionScope: String, Codable {
+    case localGroup = "local-process-group"
+    case receipt = "completion-receipt"
+    case legacyLocalGroup = "legacy-local-process-group"
 }
 
 private struct ScheduledJobCompletion: Decodable {
@@ -68,6 +79,8 @@ private struct JobStatus: Encodable {
     let admissionError: String?
     let waitingForAdmission: Bool
     let scheduledSlotCost: Int
+    let completionScope: ScheduledCompletionScope
+    let lastCompletionScope: ScheduledCompletionScope?
 }
 
 private struct JobOwnership: Codable {
@@ -75,6 +88,7 @@ private struct JobOwnership: Codable {
     let startedAt: String
     var terminationReason: String? = nil
     var reservedSlots: Int? = nil
+    var completionScope: ScheduledCompletionScope? = nil
 }
 
 private struct AgentStatus: Encodable {
@@ -150,6 +164,7 @@ private final class InfrastructureSupervisor {
     private var activeJobProcesses: [String: Process] = [:]
     private var jobLastRun: [String: String] = [:]
     private var jobLastExit: [String: Int32] = [:]
+    private var jobLastCompletionScope: [String: ScheduledCompletionScope] = [:]
     private var jobTimedOut: Set<String> = []
     private var networkFingerprint: String?
     private var receivedInitialNetworkPath = false
@@ -257,7 +272,17 @@ private final class InfrastructureSupervisor {
             }
             ownershipLock = handle
             do {
-                let saved = try decoder.decode([String: JobOwnership].self, from: Data(contentsOf: ownershipURL))
+                let fd = Darwin.open(ownershipURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                if fd < 0 && errno == ENOENT { throw CocoaError(.fileReadNoSuchFile) }
+                guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+                let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                defer { try? file.close() }
+                var info = stat()
+                guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+                      let bytes = try file.read(upToCount: 131_073), bytes.count <= 131_072 else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let saved = try decoder.decode([String: JobOwnership].self, from: bytes)
                 guard saved.values.allSatisfy({ (1...32).contains($0.reservedSlots ?? 1) }) else {
                     let reason = "Scheduled job ownership has an invalid slot reservation"
                     ownershipError = reason
@@ -359,7 +384,7 @@ private final class InfrastructureSupervisor {
         do {
             let data = try Data(contentsOf: configURL)
             let decoded = try decoder.decode(AgentConfig.self, from: data)
-            guard decoded.schema == 1 else {
+            guard [1, 2].contains(decoded.schema) else {
                 throw NSError(domain: "InfrastructureAgent", code: 78,
                               userInfo: [NSLocalizedDescriptionKey: "unsupported config schema \(decoded.schema)"])
             }
@@ -400,11 +425,15 @@ private final class InfrastructureSupervisor {
         }) else { throw invalid("invalid persistent child") }
         guard candidate.scheduledJobs.allSatisfy({
             let timeout = $0.timeoutSeconds ?? 300
+            let scope = $0.completionScope
             return !$0.id.isEmpty && !$0.command.isEmpty && $0.intervalSeconds.isFinite && $0.intervalSeconds >= 1
                 && timeout.isFinite && timeout > 0 && timeout < Double(Int.max / 1_000)
                 && ($0.cpuLimitSeconds.map { (1...86_400).contains($0) } ?? true)
                 && ($0.openFileLimit.map { (32...65_536).contains($0) } ?? true)
                 && (1...(candidate.maxScheduledJobsInFlight ?? 4)).contains($0.scheduledSlotCost ?? 1)
+                && scope != .legacyLocalGroup
+                && (candidate.schema == 1 || scope != nil)
+                && ($0.requiresCompletionReceipt == nil || scope == nil || $0.requiresCompletionReceipt == (scope == .receipt))
         }) else { throw invalid("invalid scheduled job") }
         if let statusFile = candidate.statusFile, statusFile.isEmpty {
             throw invalid("statusFile must not be empty")
@@ -562,8 +591,28 @@ private final class InfrastructureSupervisor {
         for id in pendingJobIDs {
             guard activeJobIDs.count < scheduledJobLimit,
                   recentStarts(now: Date().timeIntervalSince1970).count < scheduledStartLimit else { break }
-            if let job = jobTimerConfigs[id] { run(job) }
+            guard let job = jobTimerConfigs[id] else { continue }
+            if let hold = jobOwnership[id], job.acknowledgeUncertainRun != hold.runID {
+                pendingJobIDs.removeAll { $0 == id }
+                continue
+            }
+            if (job.scheduledSlotCost ?? 1) > availableSlots(replacing: id) {
+                let otherUnresolvedSlots = jobOwnership.filter { $0.key != id && !activeJobIDs.contains($0.key) }
+                    .values.reduce(0) { $0 + ($1.reservedSlots ?? 1) }
+                if (job.scheduledSlotCost ?? 1) <= scheduledJobLimit - otherUnresolvedSlots {
+                    // Active runs can free enough capacity for this oldest request.
+                    // Do not let another lighter request consume those freed slots.
+                    break
+                }
+                continue
+            }
+            run(job)
         }
+    }
+
+    private func availableSlots(replacing id: String) -> Int {
+        let previousSlots = jobOwnership[id].map { $0.reservedSlots ?? 1 } ?? 0
+        return scheduledJobLimit - (scheduledSlotsHeld - previousSlots)
     }
 
     private func run(_ job: ScheduledJobConfig) {
@@ -581,11 +630,11 @@ private final class InfrastructureSupervisor {
             }
         }
         let slotCost = job.scheduledSlotCost ?? 1
-        let previousSlots = jobOwnership[job.id].map { $0.reservedSlots ?? 1 } ?? 0
-        guard slotCost <= scheduledJobLimit - (scheduledSlotsHeld - previousSlots) else { return }
+        guard slotCost <= availableSlots(replacing: job.id) else { return }
         guard let agent = Bundle.main.executableURL?.path, let command = resolvedCommand(job.command) else {
             pendingJobIDs.removeAll { $0 == job.id }
             jobLastExit[job.id] = 127
+            jobLastCompletionScope.removeValue(forKey: job.id)
             writeStatus()
             return
         }
@@ -594,8 +643,9 @@ private final class InfrastructureSupervisor {
         var admitted = jobOwnership
         let timeout = job.timeoutSeconds ?? 300
         let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
+        let completionScope = job.effectiveCompletionScope
         let run = JobOwnership(runID: UUID(), startedAt: ISO8601DateFormatter().string(from: Date()),
-                               reservedSlots: slotCost)
+                               reservedSlots: slotCost, completionScope: completionScope)
         admitted[job.id] = run
         guard persistJobOwnership(admitted) else { writeStatus(); return }
         activeJobIDs.insert(job.id)
@@ -607,7 +657,7 @@ private final class InfrastructureSupervisor {
                 agent, "--run-owned-job",
                 String(job.cpuLimitSeconds ?? 0), String(job.openFileLimit ?? 0)
             ] + command
-            let requiresReceipt = job.requiresCompletionReceipt == true
+            let requiresReceipt = completionScope == .receipt
             let result = ProcessRunner.run(
                 launch,
                 timeout: timeout,
@@ -634,6 +684,7 @@ private final class InfrastructureSupervisor {
                 self.activeJobProcesses.removeValue(forKey: job.id)
                 self.jobLastRun[job.id] = ISO8601DateFormatter().string(from: Date())
                 self.jobLastExit[job.id] = result.status
+                self.jobLastCompletionScope.removeValue(forKey: job.id)
                 if self.jobOwnership[job.id]?.runID == run.runID {
                     var updated = self.jobOwnership
                     if result.timedOut {
@@ -646,10 +697,14 @@ private final class InfrastructureSupervisor {
                         updated[job.id]?.terminationReason = "Supervisor did not establish normal job completion"
                     } else if !completionConfirmed {
                         updated[job.id]?.terminationReason = "Job did not return completion evidence for this run"
+                    } else if completionScope == .localGroup && !result.outputReachedEOF {
+                        updated[job.id]?.terminationReason = "Job output stayed open after the group leader finished"
                     } else {
                         updated.removeValue(forKey: job.id)
                     }
-                    _ = self.persistJobOwnership(updated)
+                    if self.persistJobOwnership(updated), updated[job.id] == nil {
+                        self.jobLastCompletionScope[job.id] = completionScope
+                    }
                 }
                 if result.timedOut { self.jobTimedOut.insert(job.id) } else { self.jobTimedOut.remove(job.id) }
                 self.log("job \(job.id) exited \(result.status)\(result.timedOut ? " (timeout)" : "")")
@@ -776,7 +831,8 @@ private final class InfrastructureSupervisor {
                              ? "Scheduled job start budget is exhausted" : nil)
                       ),
                       waitingForAdmission: pendingJobIDs.contains(item.id),
-                      scheduledSlotCost: item.scheduledSlotCost ?? 1)
+                      scheduledSlotCost: item.scheduledSlotCost ?? 1,
+                      completionScope: item.effectiveCompletionScope, lastCompletionScope: jobLastCompletionScope[item.id])
         }
         let removedJobs = jobOwnership.filter { !desiredJobIDs.contains($0.key) }
         let report = AgentStatus(

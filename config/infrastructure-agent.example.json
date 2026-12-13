@@ -1,6 +1,6 @@
 {
   "_comment": "One signed supervisor owns persistent helpers and scheduled one-shot jobs. Commands execute directly; use absolute paths. Keep machine-specific values in the untracked ~/.config copy.",
-  "schema": 1,
+  "schema": 2,
   "statusFile": "~/Library/Application Support/ServerMonitor/infrastructure-agent-status.json",
   "persistentChildren": [
     {
@@ -21,6 +21,7 @@
       "command": ["/absolute/path/to/fail-closed-reconcile"],
       "intervalSeconds": 30,
       "timeoutSeconds": 25,
+      "completionScope": "local-process-group",
       "runAtStart": true
     },
     {
@@ -28,6 +29,7 @@
       "command": ["/absolute/path/to/safe-queue-drain"],
       "intervalSeconds": 90,
       "timeoutSeconds": 86400,
+      "completionScope": "completion-receipt",
       "runAtStart": true
     }
   ],

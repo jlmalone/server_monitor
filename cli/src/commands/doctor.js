@@ -102,6 +102,8 @@ function supervisor(path, now) {
       lastRunAt: job.lastRunAt ?? null,
       lastExitStatus: job.lastExitStatus ?? null,
       scheduledSlotCost: job.scheduledSlotCost ?? null,
+      completionScope: job.completionScope ?? null,
+      lastCompletionScope: job.lastCompletionScope ?? null,
     })),
     removedJobHolds: value.removedJobHolds ?? {},
   };

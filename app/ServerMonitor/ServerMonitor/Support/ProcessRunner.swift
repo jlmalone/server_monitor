@@ -27,6 +27,7 @@ struct ProcessRunResult {
     var terminatedBySignal = false
     var localGroupMayRemain = false
     var outputComplete = false
+    var outputReachedEOF = false
 
     var succeeded: Bool { !timedOut && status == 0 }
 
@@ -176,6 +177,7 @@ enum ProcessRunner {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         var outputEnded = false
         var outputComplete = false
+        var outputReachedEOF = false
         var truncated = false
         func drainOutput() {
             guard !outputEnded else { return }
@@ -183,6 +185,7 @@ enum ProcessRunner {
             for _ in 0..<4 {
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
                 if count == 0 {
+                    outputReachedEOF = true
                     outputComplete = !truncated
                     outputEnded = true
                     return
@@ -237,7 +240,7 @@ enum ProcessRunner {
             status: process.terminationStatus, data: data, timedOut: timedOut,
             terminatedBySignal: process.terminationReason == .uncaughtSignal,
             localGroupMayRemain: ownsProcessGroup && groupMayRemain(process.processIdentifier),
-            outputComplete: outputComplete
+            outputComplete: outputComplete, outputReachedEOF: outputReachedEOF
         )
     }
 

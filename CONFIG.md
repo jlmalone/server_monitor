@@ -312,8 +312,16 @@ After verifying the previous work and its descendants have stopped, set
 `acknowledgeUncertainRun` on the same job to the exact run ID shown in status.
 That acknowledgment permits a new run with its own ID.
 
-For a scheduled job that hands off work to another machine or process, set
-`requiresCompletionReceipt` to `true`. The command inherits
+Configuration schema 2 requires an explicit `completionScope` per scheduled
+job. Select `local-process-group` only when all work stays in the launched
+local group. The supervisor checks for remaining group members and holds
+admission if the output stream also stays open after the leader exits.
+Select `completion-receipt` for jobs that hand work to another machine,
+detach, or otherwise leave the owned group. Existing schema 1 configurations
+still work. In schema 1, `requiresCompletionReceipt: true` selects the receipt
+contract and omitted scope is reported as `legacy-local-process-group`.
+
+A receipt-producing command inherits
 `SERVER_MONITOR_JOB_RUN_ID`. After it has confirmed completion of all work
 for that run, it prints one JSON object on stdout with `schema: 1`,
 `runID` equal to the inherited UUID, and `workFinished: true`. The supervisor
@@ -322,6 +330,9 @@ holds admission even if the command exits normally. Timeout, supervisor
 interruption and an unresolved local process group still hold admission.
 The configured command is responsible for establishing completion of the
 work it handed off before issuing its receipt.
+Status distinguishes the current job's configured scope from the last
+recorded completion scope. Neither a successful command exit nor a
+local process-group check supplies proof for work delegated elsewhere.
 
 Set `maxScheduledJobsInFlight` at the top level to bound scheduled job
 admission on this supervisor. The slot budget defaults to 4 and accepts
@@ -346,7 +357,10 @@ Set `maxScheduledStartsPerMinute` at the top level to limit admitted starts
 across scheduled jobs. The default is 60 and the accepted range is 1–120.
 Reservations are recorded before launch and survive supervisor restart.
 When the budget is exhausted, a job keeps one pending request. The
-supervisor offers slots to the oldest eligible requests first. Later timer
+supervisor reserves capacity for the oldest eligible request when active
+runs can finish and free enough slots. An unresolved hold that prevents that
+request from fitting still permits other requests within its remaining
+budget. Later timer
 ticks coalesce while a job is waiting, and changing or removing a job
 discards its pending request.
 Status reports the limit and the number of reservations in the current

@@ -1,6 +1,25 @@
 import Darwin
 import Foundation
 
+private final class ProcessExitSignal: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var timestamp: DispatchTime?
+
+    func signal() {
+        lock.lock()
+        timestamp = .now()
+        lock.unlock()
+        semaphore.signal()
+    }
+
+    func observed(by deadline: DispatchTime) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timestamp.map { $0 <= deadline } ?? false
+    }
+}
+
 struct ProcessRunResult {
     let status: Int32
     let data: Data
@@ -92,13 +111,18 @@ enum ProcessRunner {
         processStarted: ((Process) -> Void)? = nil,
         shouldCancel: (() -> Bool)? = nil,
         ownsProcessGroup: Bool = false,
-        environmentOverrides: [String: String] = [:]
+        environmentOverrides: [String: String] = [:],
+        admittedDeadline: DispatchTime? = nil
     ) -> ProcessRunResult {
         guard let command = argv.first, !command.isEmpty else {
             return failure("empty command")
         }
         guard timeout.isFinite, timeout > 0, timeout < Double(Int.max / 1_000), maxOutputBytes >= 0 else {
             return failure("invalid process limits")
+        }
+        let deadline = admittedDeadline ?? (DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000))))
+        if DispatchTime.now() >= deadline {
+            return ProcessRunResult(status: -1, data: Data(), timedOut: true)
         }
 
         var environment = ProcessInfo.processInfo.environment
@@ -130,12 +154,16 @@ enum ProcessRunner {
         if includeStandardError { process.standardError = output }
         else { process.standardError = FileHandle.nullDevice }
 
-        let terminated = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in terminated.signal() }
+        let exitSignal = ProcessExitSignal()
+        let terminated = exitSignal.semaphore
+        process.terminationHandler = { _ in exitSignal.signal() }
 
         do {
             if shouldCancel?() == true {
                 return failure("cancelled")
+            }
+            if DispatchTime.now() >= deadline {
+                return ProcessRunResult(status: -1, data: Data(), timedOut: true)
             }
             try process.run()
             try? writer.close()
@@ -185,9 +213,9 @@ enum ProcessRunner {
             return terminated.wait(timeout: .now()) == .success
         }
 
-        let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
-        var timedOut = !waitForExit(until: deadline, cancellable: true)
-        if timedOut {
+        let exited = waitForExit(until: deadline, cancellable: true)
+        var timedOut = !exited || !exitSignal.observed(by: deadline)
+        if timedOut && process.isRunning {
             if !ownsProcessGroup || !signalOwnedGroup(process, signal: SIGTERM) {
                 process.terminate()
             }

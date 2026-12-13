@@ -337,8 +337,10 @@ the prior work has stopped before acknowledging the exact run ID.
 
 Scheduled jobs can set `cpuLimitSeconds` (1–86400) and `openFileLimit`
 (32–65536). The operating system applies these as per-process ceilings inherited
-by local descendants. The existing wall-clock deadline applies to the supervised
-run. Jobs with unspecified limits retain their inherited limits.
+by local descendants. The wall-clock deadline starts at admission, including
+time spent preparing to launch. A command whose deadline expires before
+launch is not started. Jobs with unspecified resource limits retain their
+inherited limits.
 
 ## Versions config
 

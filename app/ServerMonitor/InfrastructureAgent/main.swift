@@ -331,7 +331,9 @@ private final class InfrastructureSupervisor {
                 && ($0.maxSilenceSeconds == nil || $0.maxSilenceSeconds! >= 10)
         }) else { throw invalid("invalid persistent child") }
         guard candidate.scheduledJobs.allSatisfy({
-            !$0.id.isEmpty && !$0.command.isEmpty && $0.intervalSeconds >= 1 && ($0.timeoutSeconds ?? 300) > 0
+            let timeout = $0.timeoutSeconds ?? 300
+            return !$0.id.isEmpty && !$0.command.isEmpty && $0.intervalSeconds.isFinite && $0.intervalSeconds >= 1
+                && timeout.isFinite && timeout > 0 && timeout < Double(Int.max / 1_000)
                 && ($0.cpuLimitSeconds.map { (1...86_400).contains($0) } ?? true)
                 && ($0.openFileLimit.map { (32...65_536).contains($0) } ?? true)
         }) else { throw invalid("invalid scheduled job") }
@@ -501,6 +503,8 @@ private final class InfrastructureSupervisor {
             guard jobOwnership.count < scheduledJobLimit else { return }
         }
         var admitted = jobOwnership
+        let timeout = job.timeoutSeconds ?? 300
+        let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
         let run = JobOwnership(runID: UUID(), startedAt: ISO8601DateFormatter().string(from: Date()))
         admitted[job.id] = run
         guard persistJobOwnership(admitted) else { writeStatus(); return }
@@ -516,7 +520,7 @@ private final class InfrastructureSupervisor {
             let requiresReceipt = job.requiresCompletionReceipt == true
             let result = ProcessRunner.run(
                 launch,
-                timeout: job.timeoutSeconds ?? 300,
+                timeout: timeout,
                 includeStandardError: !requiresReceipt,
                 maxOutputBytes: requiresReceipt ? 8193 : 1_048_576,
                 processStarted: { process in
@@ -529,7 +533,8 @@ private final class InfrastructureSupervisor {
                     }
                 },
                 ownsProcessGroup: true,
-                environmentOverrides: ["SERVER_MONITOR_JOB_RUN_ID": run.runID.uuidString]
+                environmentOverrides: ["SERVER_MONITOR_JOB_RUN_ID": run.runID.uuidString],
+                admittedDeadline: deadline
             )
             let completionConfirmed = !requiresReceipt ||
                 (result.outputComplete && ScheduledJobCompletion.confirms(result.data, runID: run.runID))

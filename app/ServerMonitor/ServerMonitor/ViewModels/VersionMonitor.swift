@@ -46,6 +46,8 @@ private struct PackagedVersions: Decodable {
         let version: String
         let sourceCommit: String
         let artifactSha256: String
+        let statusSchemasPublished: [Int]?
+        let darkmeshStatusSchemasAccepted: [Int]?
     }
 
     let schema: Int
@@ -74,11 +76,33 @@ private struct ObservedRelease: Decodable {
     let version: String
     let sourceCommit: String?
     let artifactSha256: String?
+    var statusSchemasPublished: [Int]? = nil
+    var darkmeshStatusSchemasAccepted: [Int]? = nil
 
     var isValid: Bool {
         schema == 1 && !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (sourceCommit.map { $0.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil } ?? true)
             && (artifactSha256.map { $0.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil } ?? true)
+    }
+}
+
+struct StatusSchemaCheck: Identifiable {
+    let id: String
+    let result: String
+    let incompatible: Bool
+
+    init(_ id: String, published: [Int]?, accepted: [Int]?) {
+        self.id = id
+        guard let published, let accepted, !published.isEmpty, !accepted.isEmpty,
+              published.allSatisfy({ $0 > 0 }), accepted.allSatisfy({ $0 > 0 }) else {
+            result = "Unknown"
+            incompatible = false
+            return
+        }
+        let unsupported = Set(published).subtracting(accepted).sorted()
+        incompatible = !unsupported.isEmpty
+        result = unsupported.isEmpty ? "Schemas accepted"
+            : "Unsupported schemas: " + unsupported.map { String($0) }.joined(separator: ", ")
     }
 }
 
@@ -121,6 +145,7 @@ final class VersionMonitor: ObservableObject {
     @Published private(set) var loadedOnce = false
     @Published private(set) var releaseManifestUnavailable = false
     @Published private(set) var packagedAppVersion: String?
+    @Published private(set) var statusSchemaChecks: [StatusSchemaCheck] = []
 
     private let config: VersionsConfig?
 
@@ -151,6 +176,7 @@ final class VersionMonitor: ObservableObject {
         Task.detached {
             let manifest = cfg.releaseManifestPath.flatMap(PackagedVersions.load)
             var out: [ComponentVersion] = []
+            var runningReleases: [String: ObservedRelease] = [:]
             var runningAllowance: TimeInterval = 10
             for c in comps {
                 let installed = Self.readVersion(c.command, format: c.commandOutput, timeout: 30)
@@ -161,6 +187,9 @@ final class VersionMonitor: ObservableObject {
                     running = Self.readVersion(command, format: c.runningCommandOutput, timeout: min(3, runningAllowance))
                     runningAllowance -= Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
                 }
+                if let key = c.manifestComponent, let running {
+                    runningReleases[key] = running
+                }
                 out.append(ComponentVersion(
                     id: c.label, label: c.label,
                     version: installed?.version, failed: installed == nil,
@@ -169,10 +198,25 @@ final class VersionMonitor: ObservableObject {
                     installedIdentity: ReleaseIdentityComparison(observed: installed, packaged: packaged),
                     runningIdentity: ReleaseIdentityComparison(observed: running, packaged: packaged)))
             }
+            let packagedPublisher = manifest?.components["darkmesh"]?.statusSchemasPublished
+            let packagedConsumer = manifest?.components["server-monitor"]?.darkmeshStatusSchemasAccepted
+            let publisher = comps.filter { $0.manifestComponent == "darkmesh" }.count == 1
+                ? runningReleases["darkmesh"] : nil
+            let consumer = comps.filter { $0.manifestComponent == "server-monitor" }.count == 1
+                ? runningReleases["server-monitor"] : nil
+            let checks = manifest == nil ? [] : [
+                StatusSchemaCheck("Packaged pair", published: packagedPublisher, accepted: packagedConsumer),
+                StatusSchemaCheck("Packaged Darkmesh → running Server Monitor", published: packagedPublisher,
+                                  accepted: consumer?.darkmeshStatusSchemasAccepted),
+                StatusSchemaCheck("Running Darkmesh → packaged Server Monitor",
+                                  published: publisher?.statusSchemasPublished,
+                                  accepted: packagedConsumer),
+            ]
             let final = out
             await MainActor.run { [weak self] in
                 self?.components = final
                 self?.packagedAppVersion = manifest?.components["server-monitor"]?.version
+                self?.statusSchemaChecks = checks
                 self?.releaseManifestUnavailable = cfg.releaseManifestPath != nil && manifest == nil
                 self?.loading = false
                 self?.loadedOnce = true

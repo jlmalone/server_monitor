@@ -365,6 +365,12 @@ With a manifest component configured, the section shows packaged and running
 versions alongside the installed version. Missing evidence is shown as unknown.
 Reported version strings are compared literally. Matching strings do not
 establish artifact identity or upgrade and rollback compatibility.
+The Versions panel compares declared Darkmesh status schemas for the packaged
+pair and in each packaged-to-running direction. Running `releaseIdentity`
+observations can supply `statusSchemasPublished` for Darkmesh or
+`darkmeshStatusSchemasAccepted` for Server Monitor as arrays of positive integers.
+Absent or ambiguous running observations show unknown. These checks cover
+status document decoding only.
 
 Structured probes emit one JSON object with schema `1`, a `version`, and
 optional `sourceCommit` and `artifactSha256` values. Supply only independently

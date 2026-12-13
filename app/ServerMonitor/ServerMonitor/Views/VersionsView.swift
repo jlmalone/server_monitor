@@ -19,6 +19,9 @@ struct VersionsView: View {
                         if let packagedAppVersion = monitor.packagedAppVersion {
                             row("Server Monitor packaged", packagedAppVersion, failed: false)
                         }
+                        ForEach(monitor.statusSchemaChecks) { check in
+                            row(check.id, check.result, failed: check.incompatible)
+                        }
                         ForEach(monitor.components) { c in
                             row(c.label,
                                 c.version ?? (monitor.loading ? "…" : "unavailable"),

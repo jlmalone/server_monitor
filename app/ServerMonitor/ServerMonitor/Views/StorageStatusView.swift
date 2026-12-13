@@ -1529,7 +1529,7 @@ struct StorageStatusWindow: View {
             }
             return (interval.string(from: now.timeIntervalSince(date)) ?? "0s") + " ago"
         }
-        return "\(root.withdrawn == 1 ? "Withdrawn · " : "")revision \(root.revision) observed \(age(root.observedAt)) · exchanged \(age(root.exchangedAt))"
+        return "\(root.withdrawn == 1 ? "Withdrawn · " : "")revision \(root.revision) recorded \(age(root.observedAt)) · indexed locally \(age(root.exchangedAt))"
     }
 
     private var overview: some View {
@@ -1773,8 +1773,8 @@ struct StorageStatusWindow: View {
             Text(hit.path).textSelection(.enabled).lineLimit(3)
             Text("\(hit.machine)  ·  \(hit.drive)  ·  \(StorageDrive.bytes(hit.size))").font(.caption)
             if let verifiedAt = hit.verifiedAt, let exchangedAt = hit.exchangedAt {
-                Text("Last observed \(hit.date)  ·  Bytes verified \(verifiedAt)").font(.caption2)
-                Text("Catalog received \(exchangedAt)").font(.caption2)
+                Text("Catalog revision recorded \(hit.date)  ·  Bytes verified \(verifiedAt)").font(.caption2)
+                Text("Catalog indexed locally \(exchangedAt)").font(.caption2)
                 if let availability = hit.localAvailability, let checked = hit.availabilityCheckedAt {
                     Text("\(availability) · Checked \(checked, style: .relative) ago").font(.caption2)
                 } else {

@@ -460,6 +460,14 @@ Use the same UUID for the machine's Sietch origin where applicable.
 
 **Search Sietch** queries an existing source selected in the Catalog picker:
 
+The Infrastructure overview's Refresh action reads root metadata from up
+to eight configured local offline indexes, with a shared five-second
+budget and up to 32 roots per index. The app retains the last successful
+reading if an index is temporarily unavailable. Overview, Diagnostics and
+`sm doctor` use those readings. Revision observation, exchange and index
+read times are distinct. An old revision does not prove that an unchanged
+drive has gone unscanned.
+
 - `offlineCatalog`: a local CHOAM offline index. To show the last scheduled
   permission failure, set `maintenanceJobID` to the catalog maintenance job's
   exact Infrastructure Agent ID. With a custom supervisor status file, also

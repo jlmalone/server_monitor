@@ -141,7 +141,25 @@ function storage(path, now) {
       invalidEntries: machine.drives.length - drives.length,
     }];
   });
-  return { state: 'cached', machines, invalidEntries: cache.value.machines.length - machines.length };
+  const catalogIndexes = Array.isArray(cache.value.catalogs) ? cache.value.catalogs.slice(0, 8).flatMap(index => {
+    const readAt = (index?.readAt + 978307200) * 1000;
+    if (typeof index?.name !== 'string' || !Number.isFinite(index.readAt) || readAt > now || readAt < 0 ||
+        !Array.isArray(index.roots)) return [];
+    const asTimestamp = value => (typeof value === 'string' && timestamp.test(value) && Date.parse(value) <= now)
+      ? value : null;
+    const roots = index.roots.slice(0, 32).filter(root => typeof root?.origin === 'string' && uuid.test(root.origin) &&
+      typeof root.root === 'string' && uuid.test(root.root) && integer(root.revision) && [0, 1].includes(root.withdrawn))
+      .map(root => ({
+        origin: root.origin, root: root.root, revision: root.revision, withdrawn: root.withdrawn === 1,
+        observedAt: asTimestamp(root.observedAt), exchangedAt: asTimestamp(root.exchangedAt),
+      }));
+    return [{
+      name: index.name, indexReadAt: new Date(readAt).toISOString(),
+      roots, additionalRootsOmitted: index.more === true || index.roots.length > 32,
+      invalidEntries: Math.min(index.roots.length, 32) - roots.length,
+    }];
+  }) : [];
+  return { state: 'cached', machines, catalogIndexes, invalidEntries: cache.value.machines.length - machines.length };
 }
 
 function catalogs(path, agent) {

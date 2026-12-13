@@ -184,10 +184,31 @@ struct StorageMachine: Identifiable, Codable {
     var machineID: UUID?
 }
 
+struct CatalogRootObservation: Codable, Identifiable, Sendable {
+    var id: String { "\(origin.uuidString)/\(root.uuidString)" }
+    let origin: UUID
+    let root: UUID
+    let revision: Int64
+    let observedAt: String
+    let exchangedAt: String
+    let withdrawn: Int
+}
+
+struct CatalogIndexObservation: Codable, Identifiable, Sendable {
+    var id: String { sourcePath }
+    let name: String
+    let sourcePath: String
+    var readAt: Date?
+    var roots: [CatalogRootObservation] = []
+    var more = false
+    var state = "Never observed"
+}
+
 private struct StorageObservationCache: Codable {
     private let schema: Int
     let machines: [StorageMachine]
     let nextPeerAddress: String?
+    var catalogs: [CatalogIndexObservation]?
     private static let limit = 256 * 1024
     private static let directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/ServerMonitor/StorageCache", isDirectory: true)
@@ -206,10 +227,15 @@ private struct StorageObservationCache: Codable {
             cached.state = "Showing last reading"
             return cached
         }
-        return Self(schema: 1, machines: rows, nextPeerAddress: saved.nextPeerAddress)
+        let catalogs = saved.catalogs?.filter { $0.readAt.map { $0 <= now } == true }.map { row in
+            var cached = row
+            cached.state = "Showing last reading"
+            return cached
+        }
+        return Self(schema: 1, machines: rows, nextPeerAddress: saved.nextPeerAddress, catalogs: catalogs)
     }
 
-    static func save(machines: [StorageMachine], nextPeerAddress: String?) {
+    static func save(machines: [StorageMachine], nextPeerAddress: String?, catalogs: [CatalogIndexObservation]) {
         let rows = machines.filter { $0.observed != nil && !$0.drives.isEmpty }.map { row in
             var cached = row
             cached.state = "Showing last reading"
@@ -217,8 +243,17 @@ private struct StorageObservationCache: Codable {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(Self(schema: 1, machines: rows, nextPeerAddress: nextPeerAddress)),
-              data.count <= limit else { return }
+        let knownCatalogs = catalogs.filter { $0.readAt != nil }
+        let snapshot = Self(schema: 1, machines: rows, nextPeerAddress: nextPeerAddress, catalogs: knownCatalogs)
+        guard let full = try? encoder.encode(snapshot) else { return }
+        let data: Data
+        if full.count > limit {
+            guard let storageOnly = try? encoder.encode(Self(schema: 1, machines: rows, nextPeerAddress: nextPeerAddress)),
+                  storageOnly.count <= limit else { return }
+            data = storageOnly
+        } else {
+            data = full
+        }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -253,6 +288,7 @@ private struct StorageObservationCache: Codable {
 final class StorageMonitor: ObservableObject {
     @Published var localFree: Int64?
     @Published var machines: [StorageMachine] = []
+    @Published private(set) var catalogs: [CatalogIndexObservation] = []
     @Published var busy = false
     @Published var message = ""
     private var timer: AnyCancellable?
@@ -263,6 +299,7 @@ final class StorageMonitor: ObservableObject {
         if let cached = StorageObservationCache.restore() {
             machines = Self.currentCachedMachines(cached.machines, hosts: Self.configuredHosts())
             nextPeerAddress = cached.nextPeerAddress
+            catalogs = Self.catalogRows(Self.localCatalogSources(), cached: cached.catalogs ?? [])
         }
         refreshLocal()
         timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.refreshLocal() }
@@ -276,7 +313,7 @@ final class StorageMonitor: ObservableObject {
         refreshTask?.cancel()
         message = "Refresh stopped. Readings retain their observation time."
     }
-    func refresh(includePeers: Bool = true, peerID: String? = nil) {
+    func refresh(includePeers: Bool = true, peerID: String? = nil, includeCatalogs: Bool = false) {
         guard !busy else { return }
         refreshLocal()
         busy = true
@@ -301,6 +338,8 @@ final class StorageMonitor: ObservableObject {
             hosts = configured
         }
         let initialRows = rowsAtStart
+        let catalogSources = includeCatalogs && peerID == nil ? Self.localCatalogSources() : []
+        let cachedCatalogs = Self.catalogRows(catalogSources, cached: catalogs)
         refreshTask = Task.detached { [weak self] in
             let deadline = ProcessInfo.processInfo.systemUptime + 20
             var rows = initialRows
@@ -309,6 +348,12 @@ final class StorageMonitor: ObservableObject {
                 let localName = Host.current().localizedName ?? "This Mac"
                 Self.update(&rows, id: "local", name: localName, result: local)
                 if !Task.isCancelled { await self?.publish(rows) }
+            }
+
+            if includeCatalogs && peerID == nil && !Task.isCancelled {
+                let roots = Self.readCatalogs(catalogSources, cached: cachedCatalogs,
+                                              deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 5))
+                if !Task.isCancelled { await self?.publishCatalogs(roots) }
             }
 
             var nextAddress: String?
@@ -337,6 +382,63 @@ final class StorageMonitor: ObservableObject {
                 advancesPeerCursor: includePeers && peerID == nil, nextAddress: nextAddress
             )
         }
+    }
+
+    private static func localCatalogSources() -> [StorageConfiguration.Catalog] {
+        var paths = Set<String>()
+        return Array((StorageConfiguration.load().catalogs ?? []).filter {
+            $0.kind == "offlineCatalog" && $0.ssh == nil && ($0.path as NSString).isAbsolutePath &&
+                paths.insert($0.path).inserted
+        }.prefix(8))
+    }
+
+    private static func catalogRows(_ sources: [StorageConfiguration.Catalog],
+                                    cached: [CatalogIndexObservation]) -> [CatalogIndexObservation] {
+        sources.map { source in
+            guard let known = cached.first(where: { $0.sourcePath == source.path }) else {
+                return CatalogIndexObservation(name: source.name, sourcePath: source.path)
+            }
+            return CatalogIndexObservation(name: source.name, sourcePath: source.path, readAt: known.readAt,
+                                           roots: known.roots, more: known.more, state: known.state)
+        }
+    }
+
+    nonisolated private static func readCatalogs(_ sources: [StorageConfiguration.Catalog],
+                                                cached: [CatalogIndexObservation],
+                                                deadline: TimeInterval) -> [CatalogIndexObservation] {
+        zip(sources, cached).map { source, cachedRow in
+            var row = cachedRow
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0.25, !Task.isCancelled else {
+                row.state = "Refresh deferred"
+                return row
+            }
+            let query = """
+            SELECT origin, root, revision, observed_at AS observedAt, exchanged_at AS exchangedAt, withdrawn
+            FROM offline_roots ORDER BY origin, root LIMIT 33;
+            """
+            let result = ProcessRunner.run(
+                [source.sqlite ?? "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 500", source.path, query],
+                timeout: min(2, remaining), maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled }
+            )
+            let roots = result.data.isEmpty ? [] : try? JSONDecoder().decode([CatalogRootObservation].self, from: result.data)
+            guard result.succeeded, result.outputComplete, let roots, roots.count <= 33,
+                  roots.allSatisfy({ $0.revision > 0 && (0...1).contains($0.withdrawn) }),
+                  Set(roots.map(\.id)).count == roots.count else {
+                row.state = row.readAt == nil ? "Index unavailable" : "Index unavailable · showing last reading"
+                return row
+            }
+            row.readAt = Date()
+            row.roots = Array(roots.prefix(32))
+            row.more = roots.count > 32
+            row.state = "Index read"
+            return row
+        }
+    }
+
+    private func publishCatalogs(_ rows: [CatalogIndexObservation]) {
+        guard refreshTask?.isCancelled == false else { return }
+        catalogs = rows
     }
 
     private static func configuredHosts() -> [StorageConfiguration.Host] {
@@ -386,7 +488,7 @@ final class StorageMonitor: ObservableObject {
         cancelled: Bool, budgetReached: Bool, peerUnavailable: Bool, advancesPeerCursor: Bool, nextAddress: String?
     ) {
         if advancesPeerCursor { nextPeerAddress = nextAddress }
-        StorageObservationCache.save(machines: machines, nextPeerAddress: nextPeerAddress)
+        StorageObservationCache.save(machines: machines, nextPeerAddress: nextPeerAddress, catalogs: catalogs)
         if !cancelled {
             if peerUnavailable {
                 message = "This machine is no longer configured for storage refresh."
@@ -1088,7 +1190,7 @@ struct StorageStatusWindow: View {
                 }
                 Button("Diagnostics") { diagnosticReport = makeDiagnosticReport() }
                 Button("Refresh") {
-                    monitor.refresh()
+                    monitor.refresh(includeCatalogs: true)
                     incidentMonitor.refreshMaintenanceStatus()
                 }.disabled(monitor.busy)
                 if monitor.busy { Button("Stop") { monitor.stop() } }
@@ -1205,6 +1307,16 @@ struct StorageStatusWindow: View {
             }
         }
 
+        lines += ["", "Catalog observations"]
+        if monitor.catalogs.isEmpty { lines.append("No catalog observations available") }
+        for catalog in monitor.catalogs {
+            lines.append("\(catalog.name) · \(catalog.state)")
+            if let readAt = catalog.readAt { lines.append("  Index read \(formatter.string(from: readAt))") }
+            for root in catalog.roots {
+                lines.append("  \(catalogRootLabel(root, catalog: catalog)) · \(catalogRootStatus(root))")
+            }
+            if catalog.more { lines.append("  Additional roots omitted") }
+        }
         lines += ["", "Selected catalog maintenance"]
         if let source = search.sources.first(where: { $0.id == search.selected }) {
             lines.append(source.name)
@@ -1223,6 +1335,32 @@ struct StorageStatusWindow: View {
         if versions.loadedOnce && versions.releaseManifestUnavailable { lines.append("Packaged release manifest unavailable") }
         for check in versions.statusSchemaChecks { lines.append("\(check.id) · \(check.result)") }
         return lines.joined(separator: "\n")
+    }
+
+    private func catalogRootLabel(_ root: CatalogRootObservation, catalog: CatalogIndexObservation) -> String {
+        let source = search.sources.first { $0.path == catalog.sourcePath }
+        if let label = source?.roots?[root.root.uuidString.lowercased()] {
+            return "\(label.machine) · \(label.drive)"
+        }
+        return root.id.lowercased()
+    }
+
+    private func catalogRootStatus(_ root: CatalogRootObservation) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plainParser = ISO8601DateFormatter()
+        let now = Date()
+        let interval = DateComponentsFormatter()
+        interval.allowedUnits = [.day, .hour, .minute, .second]
+        interval.unitsStyle = .abbreviated
+        interval.maximumUnitCount = 1
+        func age(_ stamp: String) -> String {
+            guard let date = parser.date(from: stamp) ?? plainParser.date(from: stamp), date <= now else {
+                return "unknown"
+            }
+            return (interval.string(from: now.timeIntervalSince(date)) ?? "0s") + " ago"
+        }
+        return "\(root.withdrawn == 1 ? "Withdrawn · " : "")revision \(root.revision) observed \(age(root.observedAt)) · exchanged \(age(root.exchangedAt))"
     }
 
     private var overview: some View {
@@ -1270,6 +1408,19 @@ struct StorageStatusWindow: View {
                             overviewRow(machine.name, machine.state)
                         }
                     }
+                }
+            }
+            Section("Catalog observations") {
+                if monitor.catalogs.isEmpty { Text("Use Refresh to read configured local indexes.").foregroundStyle(.secondary) }
+                ForEach(monitor.catalogs) { catalog in
+                    overviewRow(catalog.name, catalog.state)
+                    if let readAt = catalog.readAt {
+                        Text("Index read \(readAt, style: .relative) ago").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(catalog.roots) { root in
+                        overviewRow(catalogRootLabel(root, catalog: catalog), catalogRootStatus(root))
+                    }
+                    if catalog.more { Text("Additional roots omitted").foregroundStyle(.secondary) }
                 }
             }
             Section("Catalog maintenance") {

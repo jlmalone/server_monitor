@@ -687,7 +687,13 @@ enum CatalogReader {
             guard source.ssh == nil else { throw failure("Offline catalogs must be local") }
             let predicate = mode == "Hash"
                 ? "l.sha256 = \(sql(query.lowercased()))"
-                : "EXISTS (SELECT 1 FROM offline_locations m WHERE m.sha256=l.sha256 AND instr(lower(m.path),lower(\(sql(query)))) > 0)"
+                : """
+                    EXISTS (
+                        SELECT 1 FROM offline_locations m
+                        JOIN offline_roots mr ON mr.origin=m.origin AND mr.root=m.root AND mr.withdrawn=0
+                        WHERE m.sha256=l.sha256 AND instr(lower(m.path),lower(\(sql(query)))) > 0
+                    )
+                    """
             let labels = source.roots ?? [:]
             func label(_ property: (StorageConfiguration.Catalog.RootLabel) -> String, fallback: String) -> String {
                 guard !labels.isEmpty else { return fallback }
@@ -781,6 +787,7 @@ enum CatalogReader {
                         SELECT m.sha256 FROM offline_path_fts
                         JOIN offline_path_keys k ON k.id=offline_path_fts.rowid
                         JOIN offline_locations m ON m.origin=k.origin AND m.root=k.root AND m.path=k.path
+                        JOIN offline_roots mr ON mr.origin=m.origin AND mr.root=m.root AND mr.withdrawn=0
                         WHERE offline_path_fts MATCH \(sql(phrase)) AND instr(lower(m.path),lower(\(sql(query)))) > 0
                     )
                     """)

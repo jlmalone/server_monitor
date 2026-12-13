@@ -820,6 +820,7 @@ struct StorageStatusWindow: View {
     private enum SectionName { case overview, drives, catalog }
     @State private var section: SectionName = .overview
     @State private var maintenanceIssue: CatalogMaintenanceReport.Issue?
+    @State private var diagnosticReport: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -828,6 +829,7 @@ struct StorageStatusWindow: View {
                 Button("Overview") { section = .overview }
                 Button("Drives") { section = .drives }
                 Button("Search Sietch") { section = .catalog }
+                Button("Diagnostics") { diagnosticReport = makeDiagnosticReport() }
                 Button("Refresh") {
                     monitor.refresh()
                     refreshMaintenanceStatus()
@@ -841,6 +843,24 @@ struct StorageStatusWindow: View {
             }
         }
         .padding(20).frame(minWidth: 720, minHeight: 480)
+        .sheet(isPresented: Binding(
+            get: { diagnosticReport != nil },
+            set: { if !$0 { diagnosticReport = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Infrastructure diagnostics").font(.headline)
+                ScrollView {
+                    Text(diagnosticReport ?? "")
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("Done") { diagnosticReport = nil }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(20)
+            .frame(minWidth: 560, minHeight: 380)
+        }
         .onAppear {
             monitor.refresh(includePeers: false)
             refreshMaintenanceStatus()
@@ -851,6 +871,69 @@ struct StorageStatusWindow: View {
     private func refreshMaintenanceStatus() {
         maintenanceIssue = search.sources.first(where: { $0.id == search.selected })
             .flatMap { CatalogMaintenanceReport.issue(for: $0) }
+    }
+
+    private func makeDiagnosticReport() -> String {
+        let formatter = ISO8601DateFormatter()
+        var lines = ["Snapshot created \(formatter.string(from: Date()))", "", "Network"]
+        if let status = darkmesh.status {
+            lines.append("Reported at \(status.timestamp)")
+            lines.append("Internet \(status.internetOk ? "available" : "unavailable")")
+            lines.append("Selected posture \(status.postureProfile ?? "unknown")")
+            lines.append("Recovery verdict \(status.verdict)")
+            let supervisor = status.servicesOk.map { $0 ? "healthy" : "degraded" } ?? "unknown"
+            lines.append("Infrastructure supervisor \(supervisor)")
+            let containment = status.vpnTransferClientBlocked.map { $0 ? "confirmed blocking" : "confirmed clear" }
+            lines.append("Transfer containment \(containment ?? "unverified")")
+        } else {
+            lines.append(darkmesh.staleReason ?? darkmesh.schemaError ?? "Current network observation unavailable")
+        }
+
+        lines += ["", "Transfer queues"]
+        if let checked = transfers.lastRefreshAt {
+            lines.append("Refresh last attempted \(formatter.string(from: checked))")
+            if let warning = transfers.lastError {
+                lines.append(warning)
+            } else {
+                lines.append("\(transfers.running) active, \(transfers.pending) pending, \(transfers.failed) need attention")
+            }
+        } else {
+            lines.append(transfers.configured ? "Waiting for transfer observations" : "Transfer sources are not configured")
+        }
+
+        lines += ["", "Storage observations"]
+        if monitor.machines.isEmpty { lines.append("No storage observations available") }
+        for machine in monitor.machines {
+            lines.append("\(machine.name) · \(machine.state)")
+            if let observed = machine.observed {
+                lines.append("  Observed \(formatter.string(from: observed))")
+                for drive in machine.drives {
+                    let warning = drive.total > 0 && Double(drive.free) / Double(drive.total) < 0.1 ? " · low free space" : ""
+                    lines.append("  \(drive.mount) · \(StorageDrive.bytes(drive.free)) free of \(StorageDrive.bytes(drive.total))\(warning)")
+                }
+            } else {
+                lines.append("  No capacity observation available")
+            }
+        }
+
+        lines += ["", "Selected catalog maintenance"]
+        if let source = search.sources.first(where: { $0.id == search.selected }) {
+            lines.append(source.name)
+        }
+        if let issue = maintenanceIssue {
+            lines += [issue.title, issue.detail, "Reported at \(formatter.string(from: issue.reportedAt))"]
+            if let runID = issue.runID { lines.append("Run ID \(runID.uuidString)") }
+        } else {
+            lines.append("No maintenance issue available for the selected catalog")
+        }
+
+        lines += ["", "Release status schemas"]
+        if !versions.loadedOnce || versions.statusSchemaChecks.isEmpty {
+            lines.append("No compatibility assessment available")
+        }
+        if versions.loadedOnce && versions.releaseManifestUnavailable { lines.append("Packaged release manifest unavailable") }
+        for check in versions.statusSchemaChecks { lines.append("\(check.id) · \(check.result)") }
+        return lines.joined(separator: "\n")
     }
 
     private var overview: some View {

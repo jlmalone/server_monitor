@@ -92,6 +92,7 @@ struct DarkmeshStatus: Codable, Equatable {
         let pfAnchor: String?
         let pfAnchorEvaluated: Bool?
         let pfKillActive: Bool?
+        let pfKillRequested: Bool?
         let checkedAt: String?
         let healthcheckValidated: Bool?
         let evidenceReason: String?
@@ -102,6 +103,7 @@ struct DarkmeshStatus: Codable, Equatable {
             case pfAnchor          = "pf_anchor"
             case pfAnchorEvaluated = "pf_anchor_evaluated"
             case pfKillActive      = "pf_kill_active"
+            case pfKillRequested   = "pf_kill_requested"
             case checkedAt         = "checked_at"
             case healthcheckValidated = "healthcheck_validated"
             case evidenceReason    = "evidence_reason"
@@ -143,9 +145,11 @@ struct DarkmeshStatus: Codable, Equatable {
     /// is intentionally blocking. Private LAN/Tailscale transfers are separate.
     var vpnTransferClientBlocked: Bool? {
         guard let pf, pf.healthcheckValidated == true, pf.evidenceReason == "confirmed",
-              pf.operationSucceeded != false, pf.pfAnchorEvaluated == true,
+              pf.operationSucceeded != false, pf.pfEnabled == true,
+              pf.pfAnchor == "com.apple/vpn-guard", pf.pfAnchorEvaluated == true,
+              let active = pf.pfKillActive, pf.pfKillRequested == active,
               PFState.isFresh(pf.checkedAt) else { return nil }
-        return pf.pfKillActive
+        return active
     }
 
     var gaveUpFaults: [String] {

@@ -82,7 +82,7 @@ struct NetworkObserved: Decodable, Equatable {
     var generalEgressGuard: Bool?
     var compact: String {
         var transfer = "transfer enforcement unverified"
-        if fresh == true, DarkmeshStatus.PFState.isFresh(transferProtectionCheckedAt),
+        if fresh == true, transferSafety == true, DarkmeshStatus.PFState.isFresh(transferProtectionCheckedAt),
            let blocked = transferProtectionBlocked {
             transfer = blocked ? "transfer block rules confirmed" : "transfer block rules cleared"
         }

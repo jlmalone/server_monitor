@@ -93,6 +93,9 @@ struct DarkmeshStatus: Codable, Equatable {
         let pfAnchorEvaluated: Bool?
         let pfKillActive: Bool?
         let checkedAt: String?
+        let healthcheckValidated: Bool?
+        let evidenceReason: String?
+        let operationSucceeded: Bool?
 
         enum CodingKeys: String, CodingKey {
             case pfEnabled         = "pf_enabled"
@@ -100,6 +103,14 @@ struct DarkmeshStatus: Codable, Equatable {
             case pfAnchorEvaluated = "pf_anchor_evaluated"
             case pfKillActive      = "pf_kill_active"
             case checkedAt         = "checked_at"
+            case healthcheckValidated = "healthcheck_validated"
+            case evidenceReason    = "evidence_reason"
+            case operationSucceeded = "operation_succeeded"
+        }
+
+        static func isFresh(_ checkedAt: String?, now: Date = Date()) -> Bool {
+            guard let checkedAt, let date = ISO8601DateFormatter().date(from: checkedAt) else { return false }
+            return (0...120).contains(now.timeIntervalSince(date))
         }
     }
 
@@ -126,11 +137,16 @@ struct DarkmeshStatus: Codable, Equatable {
 
     /// True only when the PF kill-switch is confirmed wired (anchor evaluated).
     /// nil when the status file predates the PF field (tolerate-or-warn).
-    var pfKillSwitchWired: Bool? { pf?.pfAnchorEvaluated }
+    var pfKillSwitchWired: Bool? { vpnTransferClientBlocked.map { _ in true } }
 
     /// True while the PF gate for the VPN-bound public-network transfer client
     /// is intentionally blocking. Private LAN/Tailscale transfers are separate.
-    var vpnTransferClientBlocked: Bool? { pf?.pfKillActive }
+    var vpnTransferClientBlocked: Bool? {
+        guard let pf, pf.healthcheckValidated == true, pf.evidenceReason == "confirmed",
+              pf.operationSucceeded != false, pf.pfAnchorEvaluated == true,
+              PFState.isFresh(pf.checkedAt) else { return nil }
+        return pf.pfKillActive
+    }
 
     var gaveUpFaults: [String] {
         breakers?.compactMap { key, value in value.gaveUp == true ? key : nil }.sorted() ?? []

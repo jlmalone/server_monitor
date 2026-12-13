@@ -306,6 +306,15 @@ After verifying the previous work and its descendants have stopped, set
 `acknowledgeUncertainRun` on the same job to the exact run ID shown in status.
 That acknowledgment permits a new run with its own ID.
 
+Set `maxScheduledJobsInFlight` at the top level to bound scheduled job
+admission on this supervisor. The default is 4 and the accepted range is
+1–32. Active and unresolved runs retain their slots. Jobs without a slot
+can try again at the next scheduled interval. Lowering the limit lets
+admitted work finish. Status reports the limit, the number of held slots,
+and the run IDs of holds whose jobs were removed from the configuration.
+To acknowledge a removed job's hold, restore its configuration and verify
+the prior work has stopped before acknowledging the exact run ID.
+
 Scheduled jobs can set `cpuLimitSeconds` (1–86400) and `openFileLimit`
 (32–65536). The operating system applies these as per-process ceilings inherited
 by local descendants. The existing wall-clock deadline applies to the supervised

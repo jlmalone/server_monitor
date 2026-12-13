@@ -25,6 +25,7 @@ private struct AgentConfig: Decodable {
     let schema: Int
     let persistentChildren: [ManagedChildConfig]
     let scheduledJobs: [ScheduledJobConfig]
+    let maxScheduledJobsInFlight: Int?
     let watchNetworkChanges: Bool?
     let watchPaths: [String]?
     let statusFile: String?
@@ -63,6 +64,9 @@ private struct AgentStatus: Encodable {
     let configError: String?
     let children: [ChildStatus]
     let scheduledJobs: [JobStatus]
+    let scheduledJobLimit: Int
+    let scheduledJobSlotsHeld: Int
+    let removedJobHolds: [String: UUID]
 }
 
 private final class RunningChild {
@@ -163,12 +167,14 @@ private final class InfrastructureSupervisor {
         configURL.deletingLastPathComponent().appendingPathComponent("scheduled-job-ownership.json")
     }
 
+    private var scheduledJobLimit: Int { config?.maxScheduledJobsInFlight ?? 4 }
+
     private func loadJobOwnership() {
         let directory = ownershipURL.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let lockPath = directory.appendingPathComponent("scheduled-job-ownership.lock").path
-            let handle = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
+            let handle = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
             guard handle >= 0 else {
                 ownershipError = "Scheduled job ownership lock unavailable"
                 return
@@ -301,6 +307,9 @@ private final class InfrastructureSupervisor {
         let jobIDs = candidate.scheduledJobs.map(\.id)
         guard Set(childIDs).count == childIDs.count else { throw invalid("duplicate persistent child id") }
         guard Set(jobIDs).count == jobIDs.count else { throw invalid("duplicate scheduled job id") }
+        guard candidate.maxScheduledJobsInFlight.map({ (1...32).contains($0) }) ?? true else {
+            throw invalid("maxScheduledJobsInFlight must be between 1 and 32")
+        }
         guard candidate.persistentChildren.allSatisfy({
             !$0.id.isEmpty && !$0.command.isEmpty && ($0.restartDelaySeconds ?? 10) >= 1
                 && ($0.maxSilenceSeconds == nil || $0.maxSilenceSeconds! >= 10)
@@ -464,12 +473,17 @@ private final class InfrastructureSupervisor {
             log("job \(job.id) skipped because its previous run is still active")
             return
         }
+        guard activeJobIDs.count < scheduledJobLimit else { return }
         guard let agent = Bundle.main.executableURL?.path, let command = resolvedCommand(job.command) else {
             jobLastExit[job.id] = 127
             writeStatus()
             return
         }
-        if let previous = jobOwnership[job.id], job.acknowledgeUncertainRun != previous.runID { return }
+        if let previous = jobOwnership[job.id] {
+            guard job.acknowledgeUncertainRun == previous.runID else { return }
+        } else {
+            guard jobOwnership.count < scheduledJobLimit else { return }
+        }
         var admitted = jobOwnership
         let run = JobOwnership(runID: UUID(), startedAt: ISO8601DateFormatter().string(from: Date()))
         admitted[job.id] = run
@@ -622,14 +636,20 @@ private final class InfrastructureSupervisor {
                       timedOut: jobTimedOut.contains(item.id),
                       runID: jobOwnership[item.id]?.runID,
                       terminationUncertain: jobOwnership[item.id] != nil && !activeJobIDs.contains(item.id),
-                      admissionError: ownershipError)
+                      admissionError: ownershipError ?? (
+                          jobOwnership[item.id] == nil && jobOwnership.count >= scheduledJobLimit
+                          ? "Scheduled job capacity is held by active or unresolved runs" : nil
+                      ))
         }
         let report = AgentStatus(
             timestamp: ISO8601DateFormatter().string(from: Date()),
             configLoaded: config != nil,
             configError: configError,
             children: childReports,
-            scheduledJobs: jobReports
+            scheduledJobs: jobReports,
+            scheduledJobLimit: scheduledJobLimit,
+            scheduledJobSlotsHeld: jobOwnership.count,
+            removedJobHolds: jobOwnership.filter { !desiredJobIDs.contains($0.key) }.mapValues(\.runID)
         )
         let destination = config?.statusFile.map(expandedURL) ?? defaultStatusURL
         do {

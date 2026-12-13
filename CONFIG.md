@@ -490,8 +490,18 @@ drive has gone unscanned.
   The Availability filter applies to the current bounded search page. Use
   Next page to continue even if no locations matched on this page. Missing
   mappings and unchecked paths appear as unknown. The copy group also counts
-  distinct mapped local drives with a matching byte verification on that page
+  distinct mapped drives with a matching byte verification on that page
   in the last five minutes. The count describes past verification.
+  For an enrolled SSH peer, a device binding can specify an absolute
+  `remoteRootPath` and its Unix `remoteRootIdentity` as `device:inode`.
+  The peer's enrolled `machineID` must equal the binding's catalog origin.
+  `Check remote copy` reads metadata on demand and verifies SHA-256 for files
+  up to 1 GiB. Files above that limit receive a metadata check only.
+  The SSH read has a 20-second deadline and checks the peer, root, and file
+  identity before and after the read. The catalog and remote files are
+  read-only. Search and the local availability filter initiate no SSH probes.
+  A matching remote byte verification can contribute to the recent verified
+  device count, with each mapped device counted once.
 - `sqliteCatalog`: CHOAM's existing Sietch catalog index (`files`, `files_fts`,
   `catalog_sources`). Name/path uses an FTS phrase. CID and Hash use exact matches.
   Search spans every machine/drive already in this index.

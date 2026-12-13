@@ -22,6 +22,8 @@ struct StorageConfiguration: Decodable, Sendable {
             let physicalDevice: UUID
             let localRootPath: String?
             let localVolumeUUID: UUID?
+            let remoteRootPath: String?
+            let remoteRootIdentity: String?
         }
         var id: String { name }
         let name: String
@@ -557,6 +559,7 @@ struct CatalogHit: Codable, Identifiable {
     var localAvailabilityEvidence: CatalogLocalAvailability? = nil
     var availabilityCheckedAt: Date? = nil
     var localVerificationAvailable: Bool? = nil
+    var remoteVerificationAvailable: Bool? = nil
     var physicalDevice: UUID? = nil
 }
 
@@ -807,10 +810,13 @@ enum CatalogReader {
             hits = run.data.isEmpty || run.output.isEmpty ? [] : try decoder.decode([CatalogHit].self, from: run.data)
         }
         let availabilityDeadline = ProcessInfo.processInfo.systemUptime + 2
+        let remoteOrigins = Set((StorageConfiguration.load().hosts ?? []).compactMap(\.machineID))
         let page = hits.prefix(50).map { hit in
             var checked = hit
             guard let scope = hit.catalogScope, let binding = bindingsByScope[scope] else { return checked }
             checked.physicalDevice = binding.physicalDevice
+            checked.remoteVerificationAvailable = remoteOrigins.contains(binding.origin) &&
+                binding.remoteRootPath != nil && binding.remoteRootIdentity != nil
             guard ProcessInfo.processInfo.systemUptime < availabilityDeadline,
                   let rootPath = binding.localRootPath, let volume = binding.localVolumeUUID else { return checked }
             let location = localLocation(hit, rootPath: rootPath, volume: volume)
@@ -831,6 +837,99 @@ enum CatalogReader {
     }
 
     private static let localVerificationByteLimit: Int64 = 1024 * 1024 * 1024
+
+    static func verifyRemoteCopy(_ hit: CatalogHit, in source: StorageConfiguration.Catalog) -> CatalogByteVerification {
+        guard source.kind == "offlineCatalog", let scope = hit.catalogScope, hit.size >= 0,
+              let binding = (source.physicalDevices ?? []).first(where: {
+                  "\($0.origin.uuidString.lowercased())/\($0.root.uuidString.lowercased())" == scope
+              }), let rootPath = binding.remoteRootPath, let rootIdentity = binding.remoteRootIdentity,
+              rootPath.hasPrefix("/"), !rootPath.utf8.contains(0),
+              rootIdentity.range(of: "^[0-9]+:[0-9]+$", options: .regularExpression) != nil else {
+            return .init(message: "Remote root identity is unconfigured")
+        }
+        let hosts = (StorageConfiguration.load().hosts ?? []).filter { $0.machineID == binding.origin }
+        guard hosts.count == 1, let host = hosts.first, !host.ssh.isEmpty else {
+            return .init(message: "Remote machine enrollment is missing or ambiguous")
+        }
+        let root = URL(fileURLWithPath: rootPath).standardizedFileURL
+        let components = hit.path.split(separator: "/", omittingEmptySubsequences: false)
+        guard root.path == rootPath, !hit.path.utf8.contains(0),
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              hit.cid.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+            return .init(message: "Remote catalog path or digest is invalid")
+        }
+        let file = components.reduce(root) { $0.appendingPathComponent(String($1)) }
+        let parent = file.deletingLastPathComponent()
+        let byteLimit = hit.size <= localVerificationByteLimit ? hit.size + 1 : 0
+        let quote = StorageMonitor.quote
+        let script = #"""
+        set -o pipefail
+        ulimit -t 15 || exit 76
+        root=\#(quote(rootPath))
+        file=\#(quote(file.path))
+        parent=\#(quote(parent.path))
+        expected_machine=\#(quote(binding.origin.uuidString.lowercased()))
+        expected_root=\#(quote(rootIdentity))
+        identity=${DARKMESH_MACHINE_ID_FILE:-"$HOME/.config/darkmesh/machine-id"}
+        case "$(uname -s)" in
+          Darwin)
+            fingerprint() { stat -f '%d:%i:%z:%m:%c' "$1"; }
+            digest() { shasum -a 256; }
+            ;;
+          Linux)
+            fingerprint() { stat -c '%d:%i:%s:%y:%z' "$1"; }
+            digest() { sha256sum; }
+            ;;
+          *) exit 76 ;;
+        esac
+        scope_matches() {
+            [ -f "$identity" ] && [ ! -L "$identity" ] &&
+                [ "$(head -c 37 < "$identity")" = "$expected_machine" ] &&
+                [ "$(cd -P -- "$root" && pwd -P)" = "$root" ] &&
+                [ "$(cd -P -- "$parent" && pwd -P)" = "$parent" ] || return 1
+            root_stat=$(fingerprint "$root") || return 1
+            root_rest=${root_stat#*:}
+            [ "${root_stat%%:*}:${root_rest%%:*}" = "$expected_root" ]
+        }
+        scope_matches || exit 78
+        [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || exit 74
+        before=$(fingerprint "$file") || exit 74
+        [ "${before%%:*}" = "${root_stat%%:*}" ] || exit 78
+        fields=${before#*:}
+        fields=${fields#*:}
+        [ "${fields%%:*}" = "\#(hit.size)" ] || exit 75
+        if [ "\#(byteLimit)" -gt 0 ]; then
+            hashed=$(head -c "\#(byteLimit)" < "$file" | digest) || exit 76
+            hash=${hashed%% *}
+        else
+            hash=metadata-only
+        fi
+        scope_matches && [ ! -L "$file" ] && [ "$(fingerprint "$file")" = "$before" ] || exit 78
+        printf '%s\n' "$hash"
+        """#
+        let run = ProcessRunner.run(
+            StorageMonitor.ssh(host.ssh, command: "nice -n 19 /bin/bash -c " + quote(script)),
+            timeout: 20, includeStandardError: false, maxOutputBytes: 256,
+            shouldCancel: { Task.isCancelled }
+        )
+        guard run.succeeded, run.outputComplete else {
+            switch run.status {
+            case 74: return .init(message: "Remote copy unavailable at the mapped location")
+            case 75: return .init(message: "Remote file size differs")
+            case 78: return .init(message: "Remote machine, root, or file identity unverified")
+            default: return .init(message: "Remote copy observation unavailable")
+            }
+        }
+        let output = run.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if output == "metadata-only" && byteLimit == 0 {
+            return .init(message: "Remote path readable and size matches")
+        }
+        guard output.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+            return .init(message: "Remote verification output unavailable")
+        }
+        if output == hit.cid { return .init(message: "Remote bytes match the catalog SHA-256", matched: true) }
+        return .init(message: "Remote bytes differ from the catalog SHA-256")
+    }
 
     private static func localLocation(_ hit: CatalogHit, rootPath: String, volume: UUID)
         -> (file: URL?, detail: String, evidence: CatalogLocalAvailability) {
@@ -961,7 +1060,7 @@ final class CatalogSearchModel: ObservableObject {
     @Published var note = "Search the existing index. No catalog rebuild or file scan runs automatically."
     @Published var more = false
     @Published private(set) var verifyingID: Int64?
-    @Published private(set) var localVerification: [Int64: (outcome: CatalogByteVerification, checkedAt: Date)] = [:]
+    @Published private(set) var copyVerification: [Int64: (outcome: CatalogByteVerification, checkedAt: Date)] = [:]
     private var verificationTask: Task<Void, Never>?
     private var cursor: Int64 = 0
     private var revisionToken: String?
@@ -987,20 +1086,21 @@ final class CatalogSearchModel: ObservableObject {
         verificationTask?.cancel()
         verificationTask = nil
         verifyingID = nil
-        localVerification = [:]
+        copyVerification = [:]
     }
 
-    func verify(_ hit: CatalogHit) {
-        guard verifyingID == nil, hit.localVerificationAvailable == true,
+    func verify(_ hit: CatalogHit, remote: Bool = false) {
+        let available = remote ? hit.remoteVerificationAvailable : hit.localVerificationAvailable
+        guard verifyingID == nil, available == true,
               let source = sources.first(where: { $0.id == selected }) else { return }
         verifyingID = hit.id
         let token = generation
         verificationTask = Task.detached { [weak self] in
-            let result = CatalogReader.verifyLocalCopy(hit, in: source)
+            let result = remote ? CatalogReader.verifyRemoteCopy(hit, in: source) : CatalogReader.verifyLocalCopy(hit, in: source)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.generation == token else { return }
-                self.localVerification[hit.id] = (result, Date())
+                self.copyVerification[hit.id] = (result, Date())
                 self.verifyingID = nil
                 self.verificationTask = nil
             }
@@ -1599,10 +1699,10 @@ struct StorageStatusWindow: View {
                                             Text("\(count) catalog locations · \(devices) identified physical devices · \(unknown) locations with unknown device")
                                                 .font(.caption2).foregroundStyle(.secondary)
                                         }
-                                        if copies.contains(where: { search.localVerification[$0.id]?.outcome.matched == true }) {
+                                        if copies.contains(where: { search.copyVerification[$0.id]?.outcome.matched == true }) {
                                             TimelineView(.periodic(from: Date(), by: 30)) { context in
                                                 let devices = recentlyVerifiedDevices(copies, now: context.date)
-                                                Text("\(devices) mapped local drives verified in the last five minutes on this page")
+                                                Text("\(devices) mapped drives verified in the last five minutes on this page")
                                                     .font(.caption2).foregroundStyle(.secondary)
                                             }
                                         }
@@ -1632,7 +1732,7 @@ struct StorageStatusWindow: View {
 
     private func recentlyVerifiedDevices(_ copies: [CatalogHit], now: Date) -> Int {
         Set(copies.compactMap { hit -> UUID? in
-            guard let verification = search.localVerification[hit.id], verification.outcome.matched,
+            guard let verification = search.copyVerification[hit.id], verification.outcome.matched,
                   (0...300).contains(now.timeIntervalSince(verification.checkedAt)) else { return nil }
             return hit.physicalDevice
         }).count
@@ -1655,7 +1755,12 @@ struct StorageStatusWindow: View {
                         .buttonStyle(.borderless)
                         .disabled(search.verifyingID != nil || search.busy)
                 }
-                if let verification = search.localVerification[hit.id] {
+                if hit.remoteVerificationAvailable == true {
+                    Button(search.verifyingID == hit.id ? "Checking…" : "Check remote copy") { search.verify(hit, remote: true) }
+                        .buttonStyle(.borderless)
+                        .disabled(search.verifyingID != nil || search.busy)
+                }
+                if let verification = search.copyVerification[hit.id] {
                     Text("\(verification.outcome.message) · Checked \(verification.checkedAt, style: .relative) ago").font(.caption2)
                 }
             } else {

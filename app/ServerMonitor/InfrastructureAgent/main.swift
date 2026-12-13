@@ -21,6 +21,7 @@ private struct ScheduledJobConfig: Decodable, Equatable {
     let openFileLimit: UInt64?
     let requiresCompletionReceipt: Bool?
     let scheduledSlotCost: Int?
+    let deferWhileInteractiveReads: Bool?
     let completionScope: ScheduledCompletionScope?
 
     var effectiveCompletionScope: ScheduledCompletionScope {
@@ -596,6 +597,13 @@ private final class InfrastructureSupervisor {
                 pendingJobIDs.removeAll { $0 == id }
                 continue
             }
+            let launchLease: InteractiveReadLease?
+            if job.deferWhileInteractiveReads == true {
+                guard let lease = InteractiveReadLease.acquire(exclusive: true) else { continue }
+                launchLease = lease
+            } else {
+                launchLease = nil
+            }
             if (job.scheduledSlotCost ?? 1) > availableSlots(replacing: id) {
                 let otherUnresolvedSlots = jobOwnership.filter { $0.key != id && !activeJobIDs.contains($0.key) }
                     .values.reduce(0) { $0 + ($1.reservedSlots ?? 1) }
@@ -606,7 +614,7 @@ private final class InfrastructureSupervisor {
                 }
                 continue
             }
-            run(job)
+            run(job, launchLease: launchLease)
         }
     }
 
@@ -615,7 +623,7 @@ private final class InfrastructureSupervisor {
         return scheduledJobLimit - (scheduledSlotsHeld - previousSlots)
     }
 
-    private func run(_ job: ScheduledJobConfig) {
+    private func run(_ job: ScheduledJobConfig, launchLease: InteractiveReadLease?) {
         guard !shuttingDown, config?.scheduledJobs.contains(job) == true else { return }
         guard ownershipError == nil else { return }
         guard !activeJobIDs.contains(job.id) else {
@@ -652,6 +660,7 @@ private final class InfrastructureSupervisor {
         activeJobConfigs[job.id] = job
         writeStatus()
         workQueue.async { [weak self] in
+            defer { launchLease?.release() }
             guard let self else { return }
             let launch = [
                 agent, "--run-owned-job",
@@ -664,6 +673,7 @@ private final class InfrastructureSupervisor {
                 includeStandardError: !requiresReceipt,
                 maxOutputBytes: requiresReceipt ? 8193 : 1_048_576,
                 processStarted: { process in
+                    launchLease?.release()
                     self.stateQueue.sync {
                         if self.shuttingDown {
                             if !ProcessRunner.signalOwnedGroup(process, signal: SIGTERM) { process.terminate() }

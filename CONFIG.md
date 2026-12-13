@@ -342,6 +342,12 @@ Jobs and legacy ownership records default to one slot. An admitted run
 retains its original reservation until it finishes or its exact unresolved
 run is acknowledged and replaced. A budget reduction lets admitted work
 finish and can postpone replacement until enough slots are available.
+For recurring disk-intensive maintenance, set `deferWhileInteractiveReads`
+on the scheduled job. The agent keeps pending starts queued while Server
+Monitor holds a lease for storage refresh, catalog search, or copy
+verification. Already admitted launches and running jobs continue.
+Interactive reads can still proceed when a lease is unavailable, and
+jobs that use the lease wait for the next normal admission pass.
 Status reports the limit, the number of held slots,
 and the run IDs of holds whose jobs were removed from the configuration.
 `removedJobOwnership` includes the original run start and any recorded

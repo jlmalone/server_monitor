@@ -1,6 +1,46 @@
 import Darwin
 import Foundation
 
+final class InteractiveReadLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32
+
+    private init(_ descriptor: Int32) {
+        self.descriptor = descriptor
+    }
+
+    static func acquire(exclusive: Bool = false) -> InteractiveReadLease? {
+        let root: URL
+        if let path = ProcessInfo.processInfo.environment["SERVERMONITOR_INFRASTRUCTURE_ROOT"] {
+            guard (path as NSString).isAbsolutePath else { return nil }
+            root = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/server-monitor")
+        }
+        let path = root.appendingPathComponent("interactive-read.lock").path
+        let descriptor = Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode_t(0o600))
+        guard descriptor >= 0 else { return nil }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_uid == geteuid(),
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), (info.st_mode & 0o077) == 0,
+              flock(descriptor, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
+            Darwin.close(descriptor)
+            return nil
+        }
+        return InteractiveReadLease(descriptor)
+    }
+
+    func release() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard descriptor >= 0 else { return }
+        Darwin.close(descriptor)
+        descriptor = -1
+    }
+
+    deinit { release() }
+}
+
 private final class ProcessExitSignal: @unchecked Sendable {
     let semaphore = DispatchSemaphore(value: 0)
     private let lock = NSLock()

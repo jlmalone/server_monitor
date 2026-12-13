@@ -343,6 +343,8 @@ final class StorageMonitor: ObservableObject {
         let catalogSources = includeCatalogs && peerID == nil ? Self.localCatalogSources() : []
         let cachedCatalogs = Self.catalogRows(catalogSources, cached: catalogs)
         refreshTask = Task.detached { [weak self] in
+            let readLease = InteractiveReadLease.acquire()
+            defer { readLease?.release() }
             let deadline = ProcessInfo.processInfo.systemUptime + 20
             var rows = initialRows
             if peerID == nil {
@@ -1096,6 +1098,8 @@ final class CatalogSearchModel: ObservableObject {
         verifyingID = hit.id
         let token = generation
         verificationTask = Task.detached { [weak self] in
+            let readLease = InteractiveReadLease.acquire()
+            defer { readLease?.release() }
             let result = remote ? CatalogReader.verifyRemoteCopy(hit, in: source) : CatalogReader.verifyLocalCopy(hit, in: source)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
@@ -1123,6 +1127,8 @@ final class CatalogSearchModel: ObservableObject {
         let token = UUID(); generation = token
         let searchMode = mode
         Task.detached { [weak self] in
+            let readLease = InteractiveReadLease.acquire()
+            defer { readLease?.release() }
             let result = Result {
                 try CatalogReader.read(source, query: text, mode: searchMode, cursor: start,
                                        expectedRevision: expectedRevision, copies: copies, availability: availability)

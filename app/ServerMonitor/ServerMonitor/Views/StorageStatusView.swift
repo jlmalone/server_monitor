@@ -199,6 +199,7 @@ struct CatalogRootObservation: Codable, Identifiable, Sendable {
     let observedAt: String
     let exchangedAt: String
     let withdrawn: Int
+    let lastScanMillis: Int64?
 }
 
 struct CatalogIndexObservation: Codable, Identifiable, Sendable {
@@ -426,10 +427,23 @@ final class StorageMonitor: ObservableObject {
             SELECT origin, root, revision, observed_at AS observedAt, exchanged_at AS exchangedAt, withdrawn
             FROM offline_roots ORDER BY origin, root LIMIT 33;
             """
-            let result = ProcessRunner.run(
-                [source.sqlite ?? "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 500", source.path, query],
-                timeout: min(2, remaining), maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled }
-            )
+            let withFreshness = """
+            SELECT r.origin, r.root, r.revision, r.observed_at AS observedAt, r.exchanged_at AS exchangedAt, r.withdrawn,
+                   f.validated_at_ms AS lastScanMillis
+            FROM offline_roots AS r LEFT JOIN offline_local_scan_freshness AS f
+              ON f.origin=r.origin AND f.root=r.root AND f.revision=r.revision AND f.recorded_at=r.observed_at
+             AND r.withdrawn=0
+            ORDER BY r.origin, r.root LIMIT 33;
+            """
+            let readDeadline = ProcessInfo.processInfo.systemUptime + min(2, remaining)
+            let command = [source.sqlite ?? "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 500", source.path]
+            let first = ProcessRunner.run(command + [withFreshness], timeout: min(2, remaining),
+                                          maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
+            let remainingAfterRead = readDeadline - ProcessInfo.processInfo.systemUptime
+            let result = !first.succeeded && remainingAfterRead > 0.1 && !Task.isCancelled
+                ? ProcessRunner.run(command + [query], timeout: remainingAfterRead,
+                                    maxOutputBytes: 32 * 1024, shouldCancel: { Task.isCancelled })
+                : first
             let roots = result.data.isEmpty ? [] : try? JSONDecoder().decode([CatalogRootObservation].self, from: result.data)
             guard result.succeeded, result.outputComplete, let roots, roots.count <= 33,
                   roots.allSatisfy({ $0.revision > 0 && (0...1).contains($0.withdrawn) }),
@@ -1529,7 +1543,12 @@ struct StorageStatusWindow: View {
             }
             return (interval.string(from: now.timeIntervalSince(date)) ?? "0s") + " ago"
         }
-        return "\(root.withdrawn == 1 ? "Withdrawn · " : "")revision \(root.revision) recorded \(age(root.observedAt)) · indexed locally \(age(root.exchangedAt))"
+        let revision = "\(root.withdrawn == 1 ? "Withdrawn · " : "")revision \(root.revision) recorded \(age(root.observedAt)) · indexed locally \(age(root.exchangedAt))"
+        guard let millis = root.lastScanMillis, millis > 0, root.withdrawn == 0 else { return revision }
+        let scanDate = Date(timeIntervalSince1970: Double(millis) / 1000)
+        guard scanDate <= now else { return revision }
+        let scanAge = interval.string(from: now.timeIntervalSince(scanDate)) ?? "0s"
+        return "\(revision) · last successful scan \(scanAge) ago"
     }
 
     private var overview: some View {

@@ -20,6 +20,7 @@ private struct ScheduledJobConfig: Decodable, Equatable {
     let cpuLimitSeconds: UInt64?
     let openFileLimit: UInt64?
     let requiresCompletionReceipt: Bool?
+    let scheduledSlotCost: Int?
 }
 
 private struct ScheduledJobCompletion: Decodable {
@@ -66,12 +67,14 @@ private struct JobStatus: Encodable {
     let terminationReason: String?
     let admissionError: String?
     let waitingForAdmission: Bool
+    let scheduledSlotCost: Int
 }
 
 private struct JobOwnership: Codable {
     let runID: UUID
     let startedAt: String
     var terminationReason: String? = nil
+    var reservedSlots: Int? = nil
 }
 
 private struct AgentStatus: Encodable {
@@ -190,6 +193,9 @@ private final class InfrastructureSupervisor {
     }
 
     private var scheduledJobLimit: Int { config?.maxScheduledJobsInFlight ?? 4 }
+    private var scheduledSlotsHeld: Int {
+        jobOwnership.values.reduce(0) { $0 + ($1.reservedSlots ?? 1) }
+    }
     private var scheduledStartLimit: Int { config?.maxScheduledStartsPerMinute ?? 60 }
     private var startsURL: URL {
         ownershipURL.deletingLastPathComponent().appendingPathComponent("scheduled-job-starts.json")
@@ -251,7 +257,14 @@ private final class InfrastructureSupervisor {
             }
             ownershipLock = handle
             do {
-                jobOwnership = try decoder.decode([String: JobOwnership].self, from: Data(contentsOf: ownershipURL))
+                let saved = try decoder.decode([String: JobOwnership].self, from: Data(contentsOf: ownershipURL))
+                guard saved.values.allSatisfy({ (1...32).contains($0.reservedSlots ?? 1) }) else {
+                    let reason = "Scheduled job ownership has an invalid slot reservation"
+                    ownershipError = reason
+                    log(reason)
+                    return
+                }
+                jobOwnership = saved
             } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
                 jobOwnership = [:]
             }
@@ -391,6 +404,7 @@ private final class InfrastructureSupervisor {
                 && timeout.isFinite && timeout > 0 && timeout < Double(Int.max / 1_000)
                 && ($0.cpuLimitSeconds.map { (1...86_400).contains($0) } ?? true)
                 && ($0.openFileLimit.map { (32...65_536).contains($0) } ?? true)
+                && (1...(candidate.maxScheduledJobsInFlight ?? 4)).contains($0.scheduledSlotCost ?? 1)
         }) else { throw invalid("invalid scheduled job") }
         if let statusFile = candidate.statusFile, statusFile.isEmpty {
             throw invalid("statusFile must not be empty")
@@ -565,9 +579,10 @@ private final class InfrastructureSupervisor {
                 pendingJobIDs.removeAll { $0 == job.id }
                 return
             }
-        } else {
-            guard jobOwnership.count < scheduledJobLimit else { return }
         }
+        let slotCost = job.scheduledSlotCost ?? 1
+        let previousSlots = jobOwnership[job.id].map { $0.reservedSlots ?? 1 } ?? 0
+        guard slotCost <= scheduledJobLimit - (scheduledSlotsHeld - previousSlots) else { return }
         guard let agent = Bundle.main.executableURL?.path, let command = resolvedCommand(job.command) else {
             pendingJobIDs.removeAll { $0 == job.id }
             jobLastExit[job.id] = 127
@@ -579,7 +594,8 @@ private final class InfrastructureSupervisor {
         var admitted = jobOwnership
         let timeout = job.timeoutSeconds ?? 300
         let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
-        let run = JobOwnership(runID: UUID(), startedAt: ISO8601DateFormatter().string(from: Date()))
+        let run = JobOwnership(runID: UUID(), startedAt: ISO8601DateFormatter().string(from: Date()),
+                               reservedSlots: slotCost)
         admitted[job.id] = run
         guard persistJobOwnership(admitted) else { writeStatus(); return }
         activeJobIDs.insert(job.id)
@@ -742,6 +758,7 @@ private final class InfrastructureSupervisor {
         let desiredJobIDs = Set(desiredJobs.map(\.id))
         let drainingJobs = activeJobConfigs.values.filter { !desiredJobIDs.contains($0.id) }.sorted { $0.id < $1.id }
         let startsInWindow = recentStarts(now: Date().timeIntervalSince1970).count
+        let slotsHeld = scheduledSlotsHeld
         let jobReports = (desiredJobs + drainingJobs).map { item in
             JobStatus(id: item.id, intervalSeconds: item.intervalSeconds,
                       running: activeJobIDs.contains(item.id),
@@ -753,12 +770,13 @@ private final class InfrastructureSupervisor {
                           $0.terminationReason ?? "The supervisor has no recorded completion for this run"
                       },
                       admissionError: ownershipError ?? (
-                          jobOwnership[item.id] == nil && jobOwnership.count >= scheduledJobLimit
+                          jobOwnership[item.id] == nil && (item.scheduledSlotCost ?? 1) > scheduledJobLimit - slotsHeld
                           ? "Scheduled job capacity is held by active or unresolved runs"
                           : (jobOwnership[item.id] == nil && startsInWindow >= scheduledStartLimit
                              ? "Scheduled job start budget is exhausted" : nil)
                       ),
-                      waitingForAdmission: pendingJobIDs.contains(item.id))
+                      waitingForAdmission: pendingJobIDs.contains(item.id),
+                      scheduledSlotCost: item.scheduledSlotCost ?? 1)
         }
         let removedJobs = jobOwnership.filter { !desiredJobIDs.contains($0.key) }
         let report = AgentStatus(
@@ -768,7 +786,7 @@ private final class InfrastructureSupervisor {
             children: childReports,
             scheduledJobs: jobReports,
             scheduledJobLimit: scheduledJobLimit,
-            scheduledJobSlotsHeld: jobOwnership.count,
+            scheduledJobSlotsHeld: slotsHeld,
             scheduledStartLimit: scheduledStartLimit,
             scheduledStartsInWindow: startsInWindow,
             removedJobHolds: removedJobs.mapValues(\.runID),

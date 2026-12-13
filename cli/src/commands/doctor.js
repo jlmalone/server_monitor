@@ -84,6 +84,8 @@ function supervisor(path, now) {
   return {
     ...evidence,
     configLoaded: value.configLoaded === true,
+    scheduledSlotLimit: value.scheduledJobLimit ?? null,
+    scheduledSlotsHeld: value.scheduledJobSlotsHeld ?? null,
     jobs: value.scheduledJobs.map(job => ({
       id: job.id,
       running: job.running === true,
@@ -92,6 +94,7 @@ function supervisor(path, now) {
       runID: job.runID ?? null,
       lastRunAt: job.lastRunAt ?? null,
       lastExitStatus: job.lastExitStatus ?? null,
+      scheduledSlotCost: job.scheduledSlotCost ?? null,
     })),
     removedJobHolds: value.removedJobHolds ?? {},
   };

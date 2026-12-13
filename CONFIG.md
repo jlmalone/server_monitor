@@ -324,16 +324,23 @@ The configured command is responsible for establishing completion of the
 work it handed off before issuing its receipt.
 
 Set `maxScheduledJobsInFlight` at the top level to bound scheduled job
-admission on this supervisor. The default is 4 and the accepted range is
-1–32. Active and unresolved runs retain their slots. Jobs without a slot
-can try again at the next scheduled interval. Lowering the limit lets
-admitted work finish. Status reports the limit, the number of held slots,
+admission on this supervisor. The slot budget defaults to 4 and accepts
+1–32. Set a job's `scheduledSlotCost` between 1 and the configured budget
+to reserve more capacity for work expected to use more resources.
+Jobs and legacy ownership records default to one slot. An admitted run
+retains its original reservation until it finishes or its exact unresolved
+run is acknowledged and replaced. A budget reduction lets admitted work
+finish and can postpone replacement until enough slots are available.
+Status reports the limit, the number of held slots,
 and the run IDs of holds whose jobs were removed from the configuration.
 `removedJobOwnership` includes the original run start and any recorded
 reason. Storage shows the reason and run ID when a linked catalog job has
 been removed and its hold remains.
 To acknowledge a removed job's hold, restore its configuration and verify
 the prior work has stopped before acknowledging the exact run ID.
+
+Slot costs coordinate admissions. Set per-process limits separately when a
+local command needs a CPU or open-file ceiling.
 
 Set `maxScheduledStartsPerMinute` at the top level to limit admitted starts
 across scheduled jobs. The default is 60 and the accepted range is 1–120.

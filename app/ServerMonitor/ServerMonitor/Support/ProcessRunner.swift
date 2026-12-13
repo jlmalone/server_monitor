@@ -105,11 +105,12 @@ enum SnapshotFreshness {
         return formatter
     }()
 
-    static func age(of timestamp: String, now: Date = Date()) -> TimeInterval? {
+    static func age(of timestamp: String, now: Date = Date(), rejectFuture: Bool = false) -> TimeInterval? {
         guard let date = formatter.date(from: timestamp) ?? fallbackFormatter.date(from: timestamp) else {
             return nil
         }
-        return max(0, now.timeIntervalSince(date))
+        let age = now.timeIntervalSince(date)
+        return rejectFuture && age < 0 ? nil : max(0, age)
     }
 
     static func fileAge(path: String, now: Date = Date()) -> TimeInterval? {

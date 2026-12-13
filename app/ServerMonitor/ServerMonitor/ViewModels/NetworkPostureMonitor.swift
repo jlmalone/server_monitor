@@ -92,12 +92,18 @@ final class NetworkPostureMonitor: ObservableObject {
                         throw CocoaError(.fileReadCorruptFile)
                     }
                     decoded = snapshot
-                    if let generated = decoded?.generatedAt, let age = SnapshotFreshness.age(of: generated), age > max(10, config.maxStatusAgeSeconds ?? 90) { stale = "status stale (\(Int(age))s old)" }
                 } catch { stale = "status unavailable" }
             }
             if let command = config.statusCommand, !command.isEmpty {
                 let run = ProcessRunner.run(command, timeout: 15)
                 if run.succeeded, let fresh = NetworkPostureContract.snapshot(from: run.data, kind: "darkmesh-posture") { decoded = fresh; stale = nil } else { stale = run.failureSummary() ?? "status contract unavailable" }
+            }
+            if let decoded, stale == nil {
+                if let timestamp = decoded.generatedAt, let age = SnapshotFreshness.age(of: timestamp, rejectFuture: true) {
+                    if age > max(10, config.maxStatusAgeSeconds ?? 90) { stale = "status stale (\(Int(age))s old)" }
+                } else {
+                    stale = "posture timestamp missing or invalid"
+                }
             }
             if let command = config.topologyCommand, !command.isEmpty {
                 let run = ProcessRunner.run(command, timeout: 15)

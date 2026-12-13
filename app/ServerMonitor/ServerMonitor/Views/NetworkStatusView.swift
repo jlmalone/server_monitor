@@ -134,8 +134,13 @@ struct NetworkStatusWindow: View {
                 row("Desired", monitor.snapshot?.desired ?? "unavailable")
                 row("Applied", monitor.snapshot?.enforced ?? "unavailable")
                 row("Observed", observed?.compact(currentPolicyGeneration: currentGeneration) ?? "unavailable")
-                row("Assessment", transferEvidenceExpired ? "Transfer evidence unverified" :
-                    monitor.snapshot?.assessment.map { "\($0.severity) · \($0.reason)" } ?? "unknown")
+                if let stale = monitor.staleReason {
+                    row("Assessment", stale)
+                } else if transferEvidenceExpired {
+                    row("Assessment", "Transfer evidence unverified")
+                } else {
+                    row("Assessment", monitor.snapshot?.assessment.map { "\($0.severity) · \($0.reason)" } ?? "unknown")
+                }
                 if monitor.snapshot?.enforced == "vpn-only-block-on-loss" {
                     row("All-traffic guard", !transferEvidenceExpired && currentGeneration != nil &&
                         observed?.generalEgressGuard == true ? "active" : "unverified or inactive")
@@ -143,13 +148,12 @@ struct NetworkStatusWindow: View {
                         .font(.caption)
                         .foregroundStyle(.yellow)
                 }
-                if let assessment = monitor.snapshot?.assessment, !transferEvidenceExpired {
+                if let assessment = monitor.snapshot?.assessment, monitor.staleReason == nil, !transferEvidenceExpired {
                     assessmentRow("Required", values: assessment.required, expected: true)
                     assessmentRow("Preferred", values: assessment.preferred, expected: true)
                     assessmentRow("Forbidden", values: assessment.forbidden, expected: false)
                 }
                 row("Degradation", monitor.snapshot?.degradation.joined(separator: ", ") ?? "none")
-                if let stale = monitor.staleReason { row("Availability", stale) }
             }
             .padding(.top, 2)
         }

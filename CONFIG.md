@@ -317,7 +317,7 @@ For a scheduled job that hands off work to another machine or process, set
 `SERVER_MONITOR_JOB_RUN_ID`. After it has confirmed completion of all work
 for that run, it prints one JSON object on stdout with `schema: 1`,
 `runID` equal to the inherited UUID, and `workFinished: true`. The supervisor
-checks at most 8 KiB of stdout. A missing, malformed or different-run receipt
+requires complete stdout of at most 8 KiB. A missing, malformed or different-run receipt
 holds admission even if the command exits normally. Timeout, supervisor
 interruption and an unresolved local process group still hold admission.
 The configured command is responsible for establishing completion of the

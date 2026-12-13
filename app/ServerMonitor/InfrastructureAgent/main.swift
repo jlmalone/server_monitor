@@ -530,7 +530,8 @@ private final class InfrastructureSupervisor {
                 ownsProcessGroup: true,
                 environmentOverrides: ["SERVER_MONITOR_JOB_RUN_ID": run.runID.uuidString]
             )
-            let completionConfirmed = !requiresReceipt || ScheduledJobCompletion.confirms(result.data, runID: run.runID)
+            let completionConfirmed = !requiresReceipt ||
+                (result.outputComplete && ScheduledJobCompletion.confirms(result.data, runID: run.runID))
             self.stateQueue.async {
                 self.activeJobIDs.remove(job.id)
                 self.activeJobConfigs.removeValue(forKey: job.id)

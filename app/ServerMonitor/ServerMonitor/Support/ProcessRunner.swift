@@ -7,6 +7,7 @@ struct ProcessRunResult {
     let timedOut: Bool
     var terminatedBySignal = false
     var localGroupMayRemain = false
+    var outputComplete = false
 
     var succeeded: Bool { !timedOut && status == 0 }
 
@@ -96,6 +97,9 @@ enum ProcessRunner {
         guard let command = argv.first, !command.isEmpty else {
             return failure("empty command")
         }
+        guard timeout.isFinite, timeout > 0, timeout < Double(Int.max / 1_000), maxOutputBytes >= 0 else {
+            return failure("invalid process limits")
+        }
 
         var environment = ProcessInfo.processInfo.environment
         if environment["PATH"]?.isEmpty != false {
@@ -108,67 +112,94 @@ enum ProcessRunner {
             return failure("executable not found: \(command)")
         }
 
-        let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("server-monitor-process-\(UUID().uuidString).log")
-        guard FileManager.default.createFile(atPath: outputURL.path, contents: nil),
-              let outputHandle = try? FileHandle(forWritingTo: outputURL) else {
-            return failure("unable to create process output file")
+        let output = Pipe()
+        let reader = output.fileHandleForReading
+        let writer = output.fileHandleForWriting
+        let descriptor = reader.fileDescriptor
+        defer { try? reader.close(); try? writer.close() }
+        guard fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 else {
+            return failure("unable to configure process output pipe")
         }
-        defer { try? FileManager.default.removeItem(at: outputURL) }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = Array(argv.dropFirst())
         process.environment = environment.merging(environmentOverrides) { _, override in override }
         process.currentDirectoryURL = currentDirectory
-        process.standardOutput = outputHandle
-        process.standardError = includeStandardError ? outputHandle : FileHandle.nullDevice
+        process.standardOutput = output
+        if includeStandardError { process.standardError = output }
+        else { process.standardError = FileHandle.nullDevice }
 
         let terminated = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in terminated.signal() }
 
         do {
             if shouldCancel?() == true {
-                try? outputHandle.close()
                 return failure("cancelled")
             }
             try process.run()
+            try? writer.close()
             processStarted?(process)
         } catch {
-            try? outputHandle.close()
             return failure("spawn failed: \(error.localizedDescription)")
         }
 
-        let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
-        var timedOut: Bool
-        if let shouldCancel {
-            repeat {
-                timedOut = terminated.wait(timeout: min(deadline, .now() + .milliseconds(100))) == .timedOut
-            } while timedOut && DispatchTime.now() < deadline && !shouldCancel()
-        } else {
-            timedOut = terminated.wait(timeout: deadline) == .timedOut
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var outputEnded = false
+        var outputComplete = false
+        var truncated = false
+        func drainOutput() {
+            guard !outputEnded else { return }
+            // Limit each drain so a noisy process cannot postpone its deadline.
+            for _ in 0..<4 {
+                let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
+                if count == 0 {
+                    outputComplete = !truncated
+                    outputEnded = true
+                    return
+                }
+                if count < 0 {
+                    if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR { outputEnded = true }
+                    return
+                }
+                let retained = min(count, max(0, maxOutputBytes - data.count))
+                data.append(contentsOf: buffer.prefix(retained))
+                if retained < count { truncated = true }
+            }
         }
+
+        func waitForExit(until deadline: DispatchTime, cancellable: Bool) -> Bool {
+            repeat {
+                drainOutput()
+                let wake = min(deadline, .now() + .milliseconds(25))
+                if outputEnded {
+                    if terminated.wait(timeout: wake) == .success { return true }
+                } else {
+                    if terminated.wait(timeout: .now()) == .success { return true }
+                    var event = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+                    let remaining = wake.uptimeNanoseconds > DispatchTime.now().uptimeNanoseconds ? 25 : 0
+                    _ = Darwin.poll(&event, 1, Int32(remaining))
+                }
+            } while DispatchTime.now() < deadline && (!cancellable || shouldCancel?() != true)
+            return terminated.wait(timeout: .now()) == .success
+        }
+
+        let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
+        var timedOut = !waitForExit(until: deadline, cancellable: true)
         if timedOut {
             if !ownsProcessGroup || !signalOwnedGroup(process, signal: SIGTERM) {
                 process.terminate()
             }
-            if terminated.wait(timeout: .now() + .seconds(2)) == .timedOut {
+            if !waitForExit(until: .now() + .seconds(2), cancellable: false) {
                 if !ownsProcessGroup || !signalOwnedGroup(process, signal: SIGKILL) {
-                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
                 }
-                _ = terminated.wait(timeout: .now() + .seconds(2))
+                _ = waitForExit(until: .now() + .seconds(2), cancellable: false)
             }
         }
 
-        try? outputHandle.synchronize()
-        try? outputHandle.close()
-        let data: Data
-        if let readHandle = try? FileHandle(forReadingFrom: outputURL) {
-            data = (try? readHandle.read(upToCount: maxOutputBytes)) ?? Data()
-            try? readHandle.close()
-        } else {
-            data = Data()
-        }
+        drainOutput()
 
         if process.isRunning {
             timedOut = true
@@ -177,7 +208,8 @@ enum ProcessRunner {
         return ProcessRunResult(
             status: process.terminationStatus, data: data, timedOut: timedOut,
             terminatedBySignal: process.terminationReason == .uncaughtSignal,
-            localGroupMayRemain: ownsProcessGroup && groupMayRemain(process.processIdentifier)
+            localGroupMayRemain: ownsProcessGroup && groupMayRemain(process.processIdentifier),
+            outputComplete: outputComplete
         )
     }
 

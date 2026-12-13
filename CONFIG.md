@@ -339,6 +339,9 @@ Schema (`config/versions.example.json`):
 | `components[].label` | name shown in the list |
 | `components[].command` | bounded argv executed directly; the first non-empty stdout line is the version |
 | `components[].enabled` | optional; set `false` to skip a component |
+| `releaseManifestPath` | optional absolute path to a local copy of the tap's `darkmesh-release-manifest.json` |
+| `components[].manifestComponent` | optional exact component key in the manifest, such as `choam`. Configure `command` to report the installed version only |
+| `components[].runningCommand` | optional argv that reports the version of the running service, using the same version string format as the installed check |
 
 The first non-empty line of stdout becomes the version string; a nonzero exit or
 empty output shows as `unavailable` in red. Commands run **lazily**: the first time
@@ -349,6 +352,11 @@ panels the app only runs the configured argv positionally (no interpolation, so
 paths with spaces or metacharacters cannot inject) and reads stdout; no tool names
 or host paths live in tracked source. With no `versions.json` only the app's own
 version is shown.
+
+With a manifest component configured, the section shows packaged and running
+versions alongside the installed version. Missing evidence is shown as unknown.
+Reported version strings are compared literally. Matching strings do not
+establish artifact identity or upgrade and rollback compatibility.
 
 Good version sources: a brew package (`brew list --versions <name> | awk '{print
 $NF}'`), a checkout's revision (`git -C <path> describe --tags --always --dirty`),

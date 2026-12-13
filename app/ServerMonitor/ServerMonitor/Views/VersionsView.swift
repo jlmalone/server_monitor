@@ -12,10 +12,29 @@ struct VersionsView: View {
             if monitor.hasComponents {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 4) {
+                        if monitor.releaseManifestUnavailable {
+                            Text("Packaged release manifest unavailable")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let packagedAppVersion = monitor.packagedAppVersion {
+                            row("Server Monitor packaged", packagedAppVersion, failed: false)
+                        }
                         ForEach(monitor.components) { c in
                             row(c.label,
                                 c.version ?? (monitor.loading ? "…" : "unavailable"),
                                 failed: c.failed && !monitor.loading)
+                            if c.comparesRelease && !monitor.loading {
+                                row("Packaged", c.packaged ?? "unknown", failed: false)
+                                row("Running", c.running ?? "unknown", failed: false)
+                                if let packaged = c.packaged, let installed = c.version, installed != packaged {
+                                    Text("Installed version differs from the packaged version")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                                if let running = c.running, let installed = c.version, installed != running {
+                                    Text("Running version differs from the installed version")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
                         }
                         HStack {
                             Spacer()

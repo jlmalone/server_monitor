@@ -329,6 +329,9 @@ admission on this supervisor. The default is 4 and the accepted range is
 can try again at the next scheduled interval. Lowering the limit lets
 admitted work finish. Status reports the limit, the number of held slots,
 and the run IDs of holds whose jobs were removed from the configuration.
+`removedJobOwnership` includes the original run start and any recorded
+reason. Storage shows the reason and run ID when a linked catalog job has
+been removed and its hold remains.
 To acknowledge a removed job's hold, restore its configuration and verify
 the prior work has stopped before acknowledging the exact run ID.
 

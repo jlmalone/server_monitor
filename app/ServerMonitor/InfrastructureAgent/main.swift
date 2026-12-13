@@ -82,6 +82,7 @@ private struct AgentStatus: Encodable {
     let scheduledJobLimit: Int
     let scheduledJobSlotsHeld: Int
     let removedJobHolds: [String: UUID]
+    let removedJobOwnership: [String: JobOwnership]
 }
 
 private final class RunningChild {
@@ -675,6 +676,7 @@ private final class InfrastructureSupervisor {
                           ? "Scheduled job capacity is held by active or unresolved runs" : nil
                       ))
         }
+        let removedJobs = jobOwnership.filter { !desiredJobIDs.contains($0.key) }
         let report = AgentStatus(
             timestamp: ISO8601DateFormatter().string(from: Date()),
             configLoaded: config != nil,
@@ -683,7 +685,8 @@ private final class InfrastructureSupervisor {
             scheduledJobs: jobReports,
             scheduledJobLimit: scheduledJobLimit,
             scheduledJobSlotsHeld: jobOwnership.count,
-            removedJobHolds: jobOwnership.filter { !desiredJobIDs.contains($0.key) }.mapValues(\.runID)
+            removedJobHolds: removedJobs.mapValues(\.runID),
+            removedJobOwnership: removedJobs
         )
         let destination = config?.statusFile.map(expandedURL) ?? defaultStatusURL
         do {

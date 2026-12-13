@@ -53,9 +53,16 @@ private struct CatalogMaintenanceReport: Decodable {
         let terminationReason: String?
     }
 
+    struct RemovedJob: Decodable {
+        let runID: UUID
+        let terminationReason: String?
+    }
+
     let schema: Int
     let timestamp: String?
     let scheduledJobs: [Job]
+    let removedJobHolds: [String: UUID]?
+    let removedJobOwnership: [String: RemovedJob]?
 
     static func issue(for source: StorageConfiguration.Catalog) -> Issue? {
         guard source.kind == "offlineCatalog", let jobID = source.maintenanceJobID else { return nil }
@@ -72,13 +79,19 @@ private struct CatalogMaintenanceReport: Decodable {
         defer { try? handle.close() }
         let limit = 128 * 1024
         guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
-              let report = try? JSONDecoder().decode(Self.self, from: data), report.schema == 2,
-              let job = report.scheduledJobs.first(where: { $0.id == jobID }) else { return nil }
+              let report = try? JSONDecoder().decode(Self.self, from: data), report.schema == 2 else { return nil }
         let parser = ISO8601DateFormatter()
         let now = Date()
+        let reportTime = report.timestamp.flatMap { parser.date(from: $0) }.flatMap { $0 <= now ? $0 : nil }
+        guard let job = report.scheduledJobs.first(where: { $0.id == jobID }) else {
+            let ownership = report.removedJobOwnership?[jobID]
+            guard let date = reportTime, let runID = ownership?.runID ?? report.removedJobHolds?[jobID] else { return nil }
+            return Issue(title: "Removed catalog maintenance job still holds admission",
+                         detail: ownership?.terminationReason ?? "The supervisor has no recorded completion for this run.",
+                         reportedAt: date, runID: runID)
+        }
         if job.terminationUncertain == true {
-            guard let timestamp = report.timestamp, let date = parser.date(from: timestamp),
-                  date <= now else { return nil }
+            guard let date = reportTime else { return nil }
             return Issue(title: "Catalog maintenance reported an unresolved run",
                          detail: job.terminationReason ?? "The supervisor has no recorded completion for this run.",
                          reportedAt: date, runID: job.runID)

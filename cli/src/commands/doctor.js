@@ -181,6 +181,69 @@ function releases(path) {
   return {
     state: 'packaged-declarations',
     packagedStatusCompatibility: listsKnown ? published.every(schema => accepted.includes(schema)) : null,
+    darkmeshPostureStateFormat: components.darkmesh?.postureStateFormat ?? null,
+    previousDarkmeshPostureStateFormat: components.darkmesh?.previousPackage?.postureStateFormat ?? null,
+  };
+}
+
+function postureFiles(home) {
+  const directory = join(home, '.config', 'darkmesh');
+  const policyPath = process.env.DARKMESH_ENFORCED_POSTURE_FILE || join(directory, 'posture-enforced.json');
+  const lockPath = process.env.DARKMESH_POSTURE_LOCK || join(directory, 'posture.apply.lock');
+  return {
+    policy: isAbsolute(policyPath) ? readObservation(policyPath) : { state: 'invalid-path' },
+    transition: isAbsolute(lockPath) ? readObservation(lockPath + '.transition.json') : { state: 'invalid-path' },
+  };
+}
+
+function postureCompatibility(format, policy) {
+  if (policy.state !== 'read' || policy.value.schema !== 1 || format !== 'legacy-split') return 'unverified';
+  if (['selectedProfile', 'generation', 'hostProtectTailscale'].some(key => Object.hasOwn(policy.value, key))) {
+    return 'unsupported-atomic-posture-state';
+  }
+  return 'no-atomic-posture-fields-observed';
+}
+
+function releasePreflight(agent, transfers, catalog, release, posture) {
+  const reasons = [];
+  const unknown = [];
+  if (agent.state !== 'current' || !agent.configLoaded) unknown.push('supervisor-observation-unavailable');
+  if (agent.jobs?.some(job => job.running)) reasons.push('scheduled-work-active');
+  if (agent.jobs?.some(job => job.terminationUncertain || (!job.running && job.runID)) ||
+      Object.keys(agent.removedJobHolds ?? {}).length) reasons.push('scheduled-ownership-unresolved');
+  if (transfers.sources?.some(source => source.counts?.running > 0)) reasons.push('transfer-active');
+  if (transfers.sources?.some(source => source.counts?.pending > 0)) reasons.push('transfer-queued');
+  if (transfers.state !== 'observations' || transfers.omittedSources > 0 ||
+      transfers.sources.some(source => source.state !== 'current')) unknown.push('transfer-observation-incomplete');
+  if (catalog.state !== 'observations' || catalog.omittedSources > 0 ||
+      catalog.sources.some(source => !['job-observed', 'maintenance-unassigned'].includes(source.state))) {
+    unknown.push('catalog-maintenance-observation-incomplete');
+  }
+  if (posture.transition.value?.state === 'applying' || (posture.transition.value?.strictCleanupRequired === true &&
+      posture.transition.value?.state !== 'converged')) reasons.push('posture-transition-needs-recovery');
+  if (!['missing', 'read'].includes(posture.transition.state) ||
+      (posture.transition.state === 'read' && posture.transition.value.schema !== 1)) {
+    unknown.push('posture-transition-observation-unavailable');
+  }
+  const packaged = postureCompatibility(release.darkmeshPostureStateFormat, posture.policy);
+  const rollback = postureCompatibility(release.previousDarkmeshPostureStateFormat, posture.policy);
+  const assessment = (compatibility, statusCompatibility) => {
+    const blockers = [...reasons];
+    const missing = [...unknown];
+    if (statusCompatibility === false) blockers.push('target-status-schemas-incompatible');
+    else if (statusCompatibility !== true) missing.push('target-status-compatibility-unverified');
+    if (compatibility === 'unsupported-atomic-posture-state') blockers.push(compatibility);
+    return {
+      state: blockers.length ? 'blocked-by-observed-evidence' : 'unverified',
+      blockers,
+      unknown: missing,
+      postureStateCompatibility: compatibility,
+      persistentStateCompatibility: 'unverified',
+    };
+  };
+  return {
+    packagedUpgrade: assessment(packaged, release.packagedStatusCompatibility),
+    previousDarkmeshRollback: assessment(rollback, null),
   };
 }
 
@@ -190,14 +253,18 @@ export function doctorCommand() {
   const support = join(home, 'Library', 'Application Support', 'ServerMonitor');
   const config = join(home, '.config', 'server-monitor');
   const agent = supervisor(join(support, 'infrastructure-agent-status.json'), now);
+  const transfers = queues(join(config, 'transfers.json'), home, now);
+  const catalog = catalogs(join(config, 'storage.json'), agent);
+  const release = releases(join(config, 'versions.json'));
   console.log(JSON.stringify({
     schema: 1,
     capturedAt: new Date(now).toISOString(),
     network: network(now),
     supervisor: agent,
-    transfers: queues(join(config, 'transfers.json'), home, now),
+    transfers,
     storage: storage(join(support, 'StorageCache', 'observations.json'), now),
-    catalogs: catalogs(join(config, 'storage.json'), agent),
-    releases: releases(join(config, 'versions.json')),
+    catalogs: catalog,
+    releases: release,
+    releasePreflight: releasePreflight(agent, transfers, catalog, release, postureFiles(home)),
   }, null, 2));
 }

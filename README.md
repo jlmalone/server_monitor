@@ -199,6 +199,11 @@ next page.
 local queue snapshots, and packaged release declarations. It launches no
 probes or configured commands. Missing or stale status remains visible, and
 packaged compatibility is reported separately from running software.
+The release preflight reports observed upgrade and Darkmesh rollback blockers,
+including active transfers, unresolved runs, interrupted posture application,
+and an atomic posture document paired with a legacy split-format package.
+Treat a report without observed blockers as unverified. It does not approve
+an upgrade or establish compatibility with all persistent state.
 
 Run `sm network-status` before an operation that might download dependencies or transfer large
 artifacts. The command uses the local macOS Network framework and requires an installed Swift

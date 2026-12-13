@@ -6,6 +6,7 @@ struct ProcessRunResult {
     let data: Data
     let timedOut: Bool
     var terminatedBySignal = false
+    var localGroupMayRemain = false
 
     var succeeded: Bool { !timedOut && status == 0 }
 
@@ -88,7 +89,8 @@ enum ProcessRunner {
         maxOutputBytes: Int = 1_048_576,
         currentDirectory: URL? = nil,
         processStarted: ((Process) -> Void)? = nil,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (() -> Bool)? = nil,
+        ownsProcessGroup: Bool = false
     ) -> ProcessRunResult {
         guard let command = argv.first, !command.isEmpty else {
             return failure("empty command")
@@ -146,9 +148,13 @@ enum ProcessRunner {
             timedOut = terminated.wait(timeout: deadline) == .timedOut
         }
         if timedOut {
-            process.terminate()
+            if !ownsProcessGroup || !signalOwnedGroup(process, signal: SIGTERM) {
+                process.terminate()
+            }
             if terminated.wait(timeout: .now() + .seconds(2)) == .timedOut {
-                Darwin.kill(process.processIdentifier, SIGKILL)
+                if !ownsProcessGroup || !signalOwnedGroup(process, signal: SIGKILL) {
+                    Darwin.kill(process.processIdentifier, SIGKILL)
+                }
                 _ = terminated.wait(timeout: .now() + .seconds(2))
             }
         }
@@ -169,8 +175,22 @@ enum ProcessRunner {
         }
         return ProcessRunResult(
             status: process.terminationStatus, data: data, timedOut: timedOut,
-            terminatedBySignal: process.terminationReason == .uncaughtSignal
+            terminatedBySignal: process.terminationReason == .uncaughtSignal,
+            localGroupMayRemain: ownsProcessGroup && groupMayRemain(process.processIdentifier)
         )
+    }
+
+    /// Only signal the group while its original leader is still owned and alive.
+    static func signalOwnedGroup(_ process: Process, signal: Int32) -> Bool {
+        let pid = process.processIdentifier
+        guard pid > 1, process.isRunning, getpgid(pid) == pid else { return false }
+        return Darwin.kill(-pid, signal) == 0
+    }
+
+    private static func groupMayRemain(_ pid: Int32) -> Bool {
+        guard pid > 1 else { return true }
+        if Darwin.kill(-pid, 0) == 0 { return true }
+        return errno != ESRCH
     }
 
     private static func resolve(_ command: String, path: String) -> String? {

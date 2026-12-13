@@ -218,7 +218,7 @@ private final class InfrastructureSupervisor {
                 child.process.terminate()
             }
             for process in self.activeJobProcesses.values where process.isRunning {
-                process.terminate()
+                if !ProcessRunner.signalOwnedGroup(process, signal: SIGTERM) { process.terminate() }
             }
             self.writeStatus()
             self.stateQueue.asyncAfter(deadline: .now() + .seconds(2)) {
@@ -226,7 +226,9 @@ private final class InfrastructureSupervisor {
                     Darwin.kill(child.process.processIdentifier, SIGKILL)
                 }
                 for process in self.activeJobProcesses.values where process.isRunning {
-                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    if !ProcessRunner.signalOwnedGroup(process, signal: SIGKILL) {
+                        Darwin.kill(process.processIdentifier, SIGKILL)
+                    }
                 }
                 Darwin.exit(EXIT_SUCCESS)
             }
@@ -458,6 +460,11 @@ private final class InfrastructureSupervisor {
             log("job \(job.id) skipped because its previous run is still active")
             return
         }
+        guard let agent = Bundle.main.executableURL?.path, let command = resolvedCommand(job.command) else {
+            jobLastExit[job.id] = 127
+            writeStatus()
+            return
+        }
         if let previous = jobOwnership[job.id], job.acknowledgeUncertainRun != previous.runID { return }
         var admitted = jobOwnership
         let run = JobOwnership(runID: UUID(), startedAt: ISO8601DateFormatter().string(from: Date()))
@@ -469,17 +476,18 @@ private final class InfrastructureSupervisor {
         workQueue.async { [weak self] in
             guard let self else { return }
             let result = ProcessRunner.run(
-                job.command,
+                [agent, "--run-owned-job"] + command,
                 timeout: job.timeoutSeconds ?? 300,
                 processStarted: { process in
                     self.stateQueue.sync {
                         if self.shuttingDown {
-                            process.terminate()
+                            if !ProcessRunner.signalOwnedGroup(process, signal: SIGTERM) { process.terminate() }
                         } else {
                             self.activeJobProcesses[job.id] = process
                         }
                     }
-                }
+                },
+                ownsProcessGroup: true
             )
             self.stateQueue.async {
                 self.activeJobIDs.remove(job.id)
@@ -487,7 +495,8 @@ private final class InfrastructureSupervisor {
                 self.activeJobProcesses.removeValue(forKey: job.id)
                 self.jobLastRun[job.id] = ISO8601DateFormatter().string(from: Date())
                 self.jobLastExit[job.id] = result.status
-                if !result.timedOut && !result.terminatedBySignal && !self.shuttingDown && result.status >= 0 &&
+                if !result.timedOut && !result.terminatedBySignal && !result.localGroupMayRemain &&
+                    !self.shuttingDown && result.status >= 0 &&
                     self.jobOwnership[job.id]?.runID == run.runID {
                     var cleared = self.jobOwnership
                     cleared.removeValue(forKey: job.id)
@@ -686,6 +695,24 @@ private final class InfrastructureSupervisor {
         _ = try? handle.seekToEnd()
         try? handle.write(contentsOf: Data(line.utf8))
     }
+}
+
+// Establish the group in the child before executing any configured job code.
+// The exec keeps the same PID, so the supervisor can identify the leader.
+if CommandLine.arguments.dropFirst().first == "--run-owned-job" {
+    let command = Array(CommandLine.arguments.dropFirst(2))
+    guard let executable = command.first, executable.hasPrefix("/") else { Darwin.exit(127) }
+    guard getpgrp() == getpid() || setpgid(0, 0) == 0 else { Darwin.exit(126) }
+    signal(SIGTERM, SIG_DFL)
+    signal(SIGINT, SIG_DFL)
+    signal(SIGUSR2, SIG_DFL)
+    let arguments = command.map { strdup($0) }
+    guard arguments.allSatisfy({ $0 != nil }) else { Darwin.exit(126) }
+    var argv = arguments + [nil]
+    argv.withUnsafeMutableBufferPointer { buffer in
+        _ = execv(executable, buffer.baseAddress!)
+    }
+    Darwin.exit(127)
 }
 
 // Infrastructure work must remain subordinate to interactive use. Descendant

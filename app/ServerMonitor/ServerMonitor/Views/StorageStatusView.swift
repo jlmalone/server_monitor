@@ -231,6 +231,7 @@ enum CatalogReader {
         if source.kind == "flatFile" { return try flat(source, query: query, cursor: cursor) }
         func sql(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "''") + "'" }
         let statement: String
+        var indexedStatement: String?
         if source.kind == "offlineCatalog" {
             guard source.ssh == nil else { throw failure("Offline catalogs must be local") }
             let predicate = mode == "Hash"
@@ -244,12 +245,27 @@ enum CatalogReader {
             }
             let machine = label({ $0.machine }, fallback: "l.origin")
             let drive = label({ $0.drive }, fallback: "l.root")
-            statement = """
+            func offlineStatement(_ filter: String) -> String {
+                """
                 SELECT l.rowid AS id, substr(l.path,1,4096) AS path, \(machine) AS machine, \(drive) AS drive,
                        l.size, l.sha256 AS cid, r.observed_at AS date, l.verified_at AS verifiedAt, r.exchanged_at AS exchangedAt
                 FROM offline_locations l JOIN offline_roots r ON r.origin=l.origin AND r.root=l.root
-                WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(predicate) ORDER BY l.rowid LIMIT 51;
+                WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(filter) ORDER BY l.rowid LIMIT 51;
                 """
+            }
+            statement = offlineStatement(predicate)
+            if mode != "Hash", query.unicodeScalars.count >= 3,
+               query.unicodeScalars.allSatisfy({ (32...126).contains($0.value) }) {
+                let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                indexedStatement = offlineStatement("""
+                    l.sha256 IN (
+                        SELECT m.sha256 FROM offline_path_fts
+                        JOIN offline_path_keys k ON k.id=offline_path_fts.rowid
+                        JOIN offline_locations m ON m.origin=k.origin AND m.root=k.root AND m.path=k.path
+                        WHERE offline_path_fts MATCH \(sql(phrase)) AND instr(lower(m.path),lower(\(sql(query)))) > 0
+                    )
+                    """)
+            }
         } else if source.kind == "sqliteCatalog" {
             let term = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
             let predicate: String
@@ -263,9 +279,19 @@ enum CatalogReader {
             let predicate = mode == "CID" ? "cid = \(sql(query))" : "instr(lower(file_path),lower(\(sql(query)))) > 0"
             statement = "SELECT rowid AS id, substr(file_path,1,4096) AS path, machine_name AS machine, '' AS drive, coalesce(file_size,0) AS size, cid, coalesce(verified_at,registered_at,'') AS date FROM content_locations WHERE rowid > \(cursor) AND \(predicate) ORDER BY rowid LIMIT 51;"
         } else { throw failure("Unsupported catalog type") }
-        let argv = [source.sqlite ?? "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1000", "-cmd", ".progress 10000 --limit 1000 --quiet", source.path, "PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; " + statement]
-        let command = source.ssh.map { StorageMonitor.ssh($0, command: "nice -n 19 " + argv.map(StorageMonitor.quote).joined(separator: " ")) } ?? argv
-        let run = ProcessRunner.run(command, timeout: 15, maxOutputBytes: 1_048_576)
+        func runStatement(_ sqlText: String) -> ProcessRunResult {
+            let argv = [source.sqlite ?? "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1000", "-cmd", ".progress 10000 --limit 1000 --quiet", source.path, "PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; " + sqlText]
+            let command = source.ssh.map { StorageMonitor.ssh($0, command: "nice -n 19 " + argv.map(StorageMonitor.quote).joined(separator: " ")) } ?? argv
+            return ProcessRunner.run(command, timeout: 15, maxOutputBytes: 1_048_576)
+        }
+        var run = runStatement(indexedStatement ?? statement)
+        if indexedStatement != nil, !run.succeeded, !run.timedOut {
+            let error = run.output.lowercased()
+            if error.contains("no such table: offline_path_fts") || error.contains("no such module: fts5") ||
+                error.contains("no such tokenizer: trigram") {
+                run = runStatement(statement)
+            }
+        }
         guard run.succeeded else { throw failure(run.failureSummary() ?? "Query failed") }
         let hits = run.data.isEmpty || run.output.isEmpty ? [] : try JSONDecoder().decode([CatalogHit].self, from: run.data)
         let page = Array(hits.prefix(50))

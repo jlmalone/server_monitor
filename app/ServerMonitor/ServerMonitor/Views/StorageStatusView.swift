@@ -15,6 +15,8 @@ struct StorageConfiguration: Decodable {
         let ssh: String?
         let sqlite: String?
         var roots: [String: RootLabel]? = nil
+        var maintenanceJobID: String? = nil
+        var maintenanceStatusPath: String? = nil
     }
     let hosts: [Host]?
     let catalogs: [Catalog]?
@@ -28,6 +30,39 @@ struct StorageConfiguration: Decodable {
             return Self(hosts: [], catalogs: [])
         }
         return config
+    }
+}
+
+private struct CatalogMaintenanceReport: Decodable {
+    struct Job: Decodable {
+        let id: String
+        let lastRunAt: String?
+        let lastExitStatus: Int32?
+    }
+
+    let schema: Int
+    let scheduledJobs: [Job]
+
+    static func permissionFailure(for source: StorageConfiguration.Catalog) -> Date? {
+        guard source.kind == "offlineCatalog", let jobID = source.maintenanceJobID else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let statusURL: URL
+        if let path = source.maintenanceStatusPath {
+            guard (path as NSString).isAbsolutePath else { return nil }
+            statusURL = URL(fileURLWithPath: path)
+        } else {
+            statusURL = home.appendingPathComponent("Library/Application Support/ServerMonitor/infrastructure-agent-status.json")
+        }
+        guard (try? statusURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let handle = try? FileHandle(forReadingFrom: statusURL) else { return nil }
+        defer { try? handle.close() }
+        let limit = 128 * 1024
+        guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
+              let report = try? JSONDecoder().decode(Self.self, from: data), report.schema == 2,
+              let job = report.scheduledJobs.first(where: { $0.id == jobID }), job.lastExitStatus == 77,
+              let timestamp = job.lastRunAt, let date = ISO8601DateFormatter().date(from: timestamp),
+              date <= Date() else { return nil }
+        return date
     }
 }
 
@@ -432,6 +467,7 @@ struct StorageStatusWindow: View {
     @ObservedObject var monitor: StorageMonitor
     @StateObject private var search = CatalogSearchModel()
     @State private var showSearch = false
+    @State private var maintenancePermissionFailure: Date?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -439,7 +475,10 @@ struct StorageStatusWindow: View {
                 Spacer()
                 Button("Drives") { showSearch = false }
                 Button("Search Sietch") { showSearch = true }
-                Button("Refresh") { monitor.refresh() }.disabled(monitor.busy)
+                Button("Refresh") {
+                    monitor.refresh()
+                    refreshMaintenanceStatus()
+                }.disabled(monitor.busy)
                 if monitor.busy { Button("Stop") { monitor.stop() } }
             }
             if showSearch { catalog } else { drives }
@@ -447,6 +486,11 @@ struct StorageStatusWindow: View {
         .padding(20).frame(minWidth: 720, minHeight: 480)
         .onAppear { monitor.refresh(includePeers: false) }
         .onDisappear { monitor.stop(); search.invalidate() }
+    }
+
+    private func refreshMaintenanceStatus() {
+        maintenancePermissionFailure = search.sources.first(where: { $0.id == search.selected })
+            .flatMap { CatalogMaintenanceReport.permissionFailure(for: $0) }
     }
     private var drives: some View {
         VStack(alignment: .leading) {
@@ -499,6 +543,20 @@ struct StorageStatusWindow: View {
                         }.frame(width: 180)
                     }
                 }.disabled(search.busy)
+                if let failure = maintenancePermissionFailure {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Catalog maintenance reported a permission failure")
+                            .font(.callout.weight(.semibold))
+                        HStack(spacing: 4) {
+                            Text("Last reported")
+                            Text(failure, style: .relative)
+                            Text("ago")
+                        }.font(.caption)
+                        Text("Restore the scheduled scanner’s access to its volume and state directory. Search still uses the published catalog.")
+                            .font(.caption)
+                    }
+                    .foregroundStyle(.secondary)
+                }
                 HStack {
                     TextField("Search all indexed machines and drives", text: $search.query).onSubmit { search.search() }.disabled(search.busy)
                     Button("Search") { search.search() }.disabled(search.busy)
@@ -527,7 +585,12 @@ struct StorageStatusWindow: View {
                 }
             }
         }
-        .onChange(of: search.selected) { _ in search.mode = "Name / path"; search.invalidate() }
+        .onAppear { refreshMaintenanceStatus() }
+        .onChange(of: search.selected) { _ in
+            search.mode = "Name / path"
+            search.invalidate()
+            refreshMaintenanceStatus()
+        }
         .onChange(of: search.mode) { _ in search.invalidate() }
         .onChange(of: search.query) { _ in search.invalidate() }
     }

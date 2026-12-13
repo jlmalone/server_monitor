@@ -380,6 +380,11 @@ private topology belong in tracked configuration.
 
 **Search Sietch** queries an existing source selected in the Catalog picker:
 
+- `offlineCatalog`: a local CHOAM offline index. To show the last scheduled
+  permission failure, set `maintenanceJobID` to the catalog maintenance job's
+  exact Infrastructure Agent ID. With a custom supervisor status file, also
+  set `maintenanceStatusPath` to its absolute local path. The view reads status
+  when opened, when changing catalogs, and on Refresh.
 - `sqliteCatalog`: CHOAM's existing Sietch catalog index (`files`, `files_fts`,
   `catalog_sources`). Name/path uses an FTS phrase. CID and Hash use exact matches.
   Search spans every machine/drive already in this index.

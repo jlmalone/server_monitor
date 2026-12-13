@@ -8,7 +8,13 @@ struct StorageConfiguration: Decodable {
     struct Host: Decodable { let address: String; let ssh: String }
     struct Catalog: Decodable, Identifiable {
         struct RootLabel: Decodable { let machine: String; let drive: String }
-        struct DeviceBinding: Decodable { let origin: UUID; let root: UUID; let physicalDevice: UUID }
+        struct DeviceBinding: Decodable, Equatable {
+            let origin: UUID
+            let root: UUID
+            let physicalDevice: UUID
+            let localRootPath: String?
+            let localVolumeUUID: UUID?
+        }
         var id: String { name }
         let name: String
         let kind: String
@@ -256,6 +262,9 @@ struct CatalogHit: Codable, Identifiable {
     var knownLocations: Int? = nil
     var knownPhysicalDevices: Int? = nil
     var locationsWithoutDeviceIdentity: Int? = nil
+    var catalogScope: String? = nil
+    var localAvailability: String? = nil
+    var availabilityCheckedAt: Date? = nil
 }
 
 struct CatalogPage: Encodable {
@@ -319,6 +328,7 @@ enum CatalogReader {
         let statement: String
         var indexedStatement: String?
         var deviceBindings = ""
+        var bindingsByScope: [String: StorageConfiguration.Catalog.DeviceBinding] = [:]
         if source.kind == "offlineCatalog" {
             guard source.ssh == nil else { throw failure("Offline catalogs must be local") }
             let predicate = mode == "Hash"
@@ -337,9 +347,10 @@ enum CatalogReader {
             var devices: [String: UUID] = [:]
             for binding in bindings {
                 let key = "\(binding.origin.uuidString.lowercased())/\(binding.root.uuidString.lowercased())"
-                if let existing = devices[key], existing != binding.physicalDevice {
+                if let existing = bindingsByScope[key], existing != binding {
                     throw failure("An offline catalog root has conflicting physical device mappings.")
                 }
+                bindingsByScope[key] = binding
                 devices[key] = binding.physicalDevice
             }
             deviceBindings = devices.sorted { $0.key < $1.key }.map { key, device in
@@ -352,7 +363,8 @@ enum CatalogReader {
                 WITH device_roots(origin,root,device) AS (\(deviceRows)),
                 page AS (
                 SELECT l.rowid AS id, substr(l.path,1,4096) AS path, \(machine) AS machine, \(drive) AS drive,
-                       l.size, l.sha256 AS cid, r.observed_at AS date, l.verified_at AS verifiedAt, r.exchanged_at AS exchangedAt
+                       l.size, l.sha256 AS cid, r.observed_at AS date, l.verified_at AS verifiedAt, r.exchanged_at AS exchangedAt,
+                       CASE WHEN length(l.path) <= 4096 THEN lower(l.origin) || '/' || lower(l.root) END AS catalogScope
                 FROM offline_locations l JOIN offline_roots r ON r.origin=l.origin AND r.root=l.root
                 WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(filter) ORDER BY l.rowid LIMIT 51
                 ),
@@ -373,7 +385,7 @@ enum CatalogReader {
                 (SELECT json_group_array(json_object('id',id,'path',path,'machine',machine,'drive',drive,
                     'size',size,'cid',cid,'date',date,'verifiedAt',verifiedAt,'exchangedAt',exchangedAt,
                     'knownLocations',knownLocations,'knownPhysicalDevices',knownPhysicalDevices,
-                    'locationsWithoutDeviceIdentity',locationsWithoutDeviceIdentity))
+                    'locationsWithoutDeviceIdentity',locationsWithoutDeviceIdentity,'catalogScope',catalogScope))
                  FROM (SELECT page.*, copy_totals.knownLocations, copy_totals.knownPhysicalDevices,
                               copy_totals.locationsWithoutDeviceIdentity
                        FROM page JOIN copy_totals USING (cid) ORDER BY id)) AS hits;
@@ -436,12 +448,45 @@ enum CatalogReader {
         } else {
             hits = run.data.isEmpty || run.output.isEmpty ? [] : try decoder.decode([CatalogHit].self, from: run.data)
         }
-        let page = Array(hits.prefix(50))
+        let availabilityDeadline = ProcessInfo.processInfo.systemUptime + 2
+        let page = hits.prefix(50).map { hit in
+            guard ProcessInfo.processInfo.systemUptime < availabilityDeadline,
+                  let scope = hit.catalogScope, let binding = bindingsByScope[scope],
+                  let rootPath = binding.localRootPath, let volume = binding.localVolumeUUID else { return hit }
+            var checked = hit
+            checked.localAvailability = localAvailability(hit, rootPath: rootPath, volume: volume)
+            checked.availabilityCheckedAt = Date()
+            return checked
+        }
         let note = source.kind == "offlineCatalog"
             ? "Local observations. Copy availability is unknown until checked."
             : "Catalog observations, not proof that files are currently present. Scan dates appear on each result."
         return CatalogPage(hits: page, cursor: page.last?.id ?? cursor, more: hits.count > 50, note: note,
                            revisionToken: revisionToken)
+    }
+
+    private static func localAvailability(_ hit: CatalogHit, rootPath: String, volume: UUID) -> String {
+        let root = URL(fileURLWithPath: rootPath).standardizedFileURL
+        guard rootPath.hasPrefix("/"), root.path == rootPath,
+              root.resolvingSymlinksInPath().path == root.path,
+              let rootInfo = try? root.resourceValues(forKeys: [.isDirectoryKey, .volumeIsLocalKey, .volumeUUIDStringKey]),
+              rootInfo.isDirectory == true, rootInfo.volumeIsLocal == true,
+              rootInfo.volumeUUIDString.flatMap(UUID.init(uuidString:)) == volume else {
+            return "Mapped local volume unavailable or unverified"
+        }
+        let components = hit.path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty, components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              !hit.path.utf8.contains(0) else { return "Catalog path unavailable for local check" }
+        let file = components.reduce(root) { $0.appendingPathComponent(String($1)) }
+        guard file.path == file.resolvingSymlinksInPath().path,
+              let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isReadableKey, .fileSizeKey, .volumeUUIDStringKey]),
+              info.isRegularFile == true,
+              info.volumeUUIDString.flatMap(UUID.init(uuidString:)) == volume else {
+            return "File unavailable at mapped location"
+        }
+        guard info.isReadable == true else { return "File is not readable at mapped location" }
+        guard let size = info.fileSize, Int64(size) == hit.size else { return "Local file size differs" }
+        return "Local path readable and size matches"
     }
     static func failure(_ message: String) -> NSError { NSError(domain: "Storage", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     static func flat(_ source: StorageConfiguration.Catalog, query: String, cursor: Int64) throws -> CatalogPage {
@@ -683,7 +728,12 @@ struct StorageStatusWindow: View {
             Text("\(hit.machine)  ·  \(hit.drive)  ·  \(StorageDrive.bytes(hit.size))").font(.caption)
             if let verifiedAt = hit.verifiedAt, let exchangedAt = hit.exchangedAt {
                 Text("Last observed \(hit.date)  ·  Bytes verified \(verifiedAt)").font(.caption2)
-                Text("Catalog received \(exchangedAt)  ·  Availability unknown").font(.caption2)
+                Text("Catalog received \(exchangedAt)").font(.caption2)
+                if let availability = hit.localAvailability, let checked = hit.availabilityCheckedAt {
+                    Text("\(availability) · Checked \(checked, style: .relative) ago").font(.caption2)
+                } else {
+                    Text("Availability unknown").font(.caption2)
+                }
             } else {
                 Text("Historical catalog date \(hit.date)").font(.caption2)
             }

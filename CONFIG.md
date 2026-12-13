@@ -443,6 +443,11 @@ private topology belong in tracked configuration.
   display names. Search counts distinct identified devices across the published
   locations for each digest, and shows unmapped locations separately. These
   counts describe catalog observations and carry no current availability claim.
+  A device mapping can also provide `localRootPath` (the absolute, canonical
+  mounted root) and `localVolumeUUID` (the mounted volume identity). For
+  displayed rows with both fields, search checks local paths and reports
+  readable regular files whose size and volume agree with the mapping. The
+  check is local metadata only and does not reread the file contents.
 - `sqliteCatalog`: CHOAM's existing Sietch catalog index (`files`, `files_fts`,
   `catalog_sources`). Name/path uses an FTS phrase. CID and Hash use exact matches.
   Search spans every machine/drive already in this index.

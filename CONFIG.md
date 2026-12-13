@@ -306,6 +306,11 @@ After verifying the previous work and its descendants have stopped, set
 `acknowledgeUncertainRun` on the same job to the exact run ID shown in status.
 That acknowledgment permits a new run with its own ID.
 
+Scheduled jobs can set `cpuLimitSeconds` (1–86400) and `openFileLimit`
+(32–65536). The operating system applies these as per-process ceilings inherited
+by local descendants. The existing wall-clock deadline applies to the supervised
+run. Jobs with unspecified limits retain their inherited limits.
+
 ## Versions config
 
 Surface the version and build of the app itself plus the tools it monitors, in a

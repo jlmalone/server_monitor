@@ -17,6 +17,8 @@ private struct ScheduledJobConfig: Decodable, Equatable {
     let timeoutSeconds: Double?
     let runAtStart: Bool?
     let acknowledgeUncertainRun: UUID?
+    let cpuLimitSeconds: UInt64?
+    let openFileLimit: UInt64?
 }
 
 private struct AgentConfig: Decodable {
@@ -305,6 +307,8 @@ private final class InfrastructureSupervisor {
         }) else { throw invalid("invalid persistent child") }
         guard candidate.scheduledJobs.allSatisfy({
             !$0.id.isEmpty && !$0.command.isEmpty && $0.intervalSeconds >= 1 && ($0.timeoutSeconds ?? 300) > 0
+                && ($0.cpuLimitSeconds.map { (1...86_400).contains($0) } ?? true)
+                && ($0.openFileLimit.map { (32...65_536).contains($0) } ?? true)
         }) else { throw invalid("invalid scheduled job") }
         if let statusFile = candidate.statusFile, statusFile.isEmpty {
             throw invalid("statusFile must not be empty")
@@ -475,8 +479,12 @@ private final class InfrastructureSupervisor {
         writeStatus()
         workQueue.async { [weak self] in
             guard let self else { return }
+            let launch = [
+                agent, "--run-owned-job",
+                String(job.cpuLimitSeconds ?? 0), String(job.openFileLimit ?? 0)
+            ] + command
             let result = ProcessRunner.run(
-                [agent, "--run-owned-job"] + command,
+                launch,
                 timeout: job.timeoutSeconds ?? 300,
                 processStarted: { process in
                     self.stateQueue.sync {
@@ -700,12 +708,20 @@ private final class InfrastructureSupervisor {
 // Establish the group in the child before executing any configured job code.
 // The exec keeps the same PID, so the supervisor can identify the leader.
 if CommandLine.arguments.dropFirst().first == "--run-owned-job" {
-    let command = Array(CommandLine.arguments.dropFirst(2))
+    let launch = CommandLine.arguments
+    guard launch.count >= 5,
+          let cpu = UInt64(launch[2]), cpu <= 86_400,
+          let files = UInt64(launch[3]), files == 0 || (32...65_536).contains(files) else { Darwin.exit(126) }
+    let command = Array(launch.dropFirst(4))
     guard let executable = command.first, executable.hasPrefix("/") else { Darwin.exit(127) }
     guard getpgrp() == getpid() || setpgid(0, 0) == 0 else { Darwin.exit(126) }
     signal(SIGTERM, SIG_DFL)
     signal(SIGINT, SIG_DFL)
     signal(SIGUSR2, SIG_DFL)
+    guard applyJobLimit(RLIMIT_CPU, cpu), applyJobLimit(RLIMIT_NOFILE, files) else {
+        fputs("Scheduled job resource limits could not be applied\n", stderr)
+        Darwin.exit(126)
+    }
     let arguments = command.map { strdup($0) }
     guard arguments.allSatisfy({ $0 != nil }) else { Darwin.exit(126) }
     var argv = arguments + [nil]
@@ -713,6 +729,15 @@ if CommandLine.arguments.dropFirst().first == "--run-owned-job" {
         _ = execv(executable, buffer.baseAddress!)
     }
     Darwin.exit(127)
+}
+
+private func applyJobLimit(_ resource: Int32, _ requested: UInt64) -> Bool {
+    if requested == 0 { return true }
+    var limit = rlimit(rlim_cur: 0, rlim_max: 0)
+    guard getrlimit(resource, &limit) == 0 else { return false }
+    limit.rlim_max = min(limit.rlim_max, requested)
+    limit.rlim_cur = min(limit.rlim_cur, limit.rlim_max)
+    return setrlimit(resource, &limit) == 0
 }
 
 // Infrastructure work must remain subordinate to interactive use. Descendant

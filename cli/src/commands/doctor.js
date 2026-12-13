@@ -69,6 +69,7 @@ function network(now) {
   return {
     ...evidence,
     machineId: value.schema === 5 ? value.machine_id.toLowerCase() : null,
+    statusSchema: value.schema,
     internetAvailable: value.internet_ok,
     posture: value.posture_profile ?? null,
     supervisorHealthy: typeof value.services_ok === 'boolean' ? value.services_ok : null,
@@ -212,6 +213,16 @@ function releases(path) {
     darkmeshPostureStateFormat: components.darkmesh?.postureStateFormat ?? null,
     previousDarkmeshPostureStateFormat: components.darkmesh?.previousPackage?.postureStateFormat ?? null,
     componentRevisions: Object.fromEntries(Object.entries(components).map(([id, component]) => [id, component.sourceCommit])),
+    choamOfflineCatalogFormats: components.choam?.catalogFormats ?? null,
+    previousChoamOfflineCatalogFormats: components.choam?.previousPackage?.catalogFormats ?? null,
+    supervisorConfigSchemasAccepted: components['server-monitor']?.supervisorConfigSchemasAccepted ?? null,
+    previousSupervisorConfigSchemasAccepted: components['server-monitor']?.previousPackage?.supervisorConfigSchemasAccepted ?? null,
+    previousMonitorStatusSchemasAccepted: components['server-monitor']?.previousPackage?.darkmeshStatusSchemasAccepted ?? null,
+    previousArtifactPins: Object.fromEntries(Object.entries(components).flatMap(([id, component]) => {
+      const previous = component.previousPackage;
+      if (!previous || typeof previous.version !== 'string' || !/^[0-9a-f]{64}$/.test(previous.artifactSha256)) return [];
+      return [[id, { version: previous.version, sha256: previous.artifactSha256, eligibility: 'unverified' }]];
+    })),
   };
 }
 
@@ -233,7 +244,7 @@ function postureCompatibility(format, policy) {
   return 'no-atomic-posture-fields-observed';
 }
 
-function releasePreflight(agent, transfers, catalog, release, posture) {
+function releasePreflight(agent, transfers, catalog, release, posture, networkReport, supervisorConfig) {
   const reasons = [];
   const unknown = [];
   if (agent.state !== 'current' || !agent.configLoaded) unknown.push('supervisor-observation-unavailable');
@@ -256,11 +267,22 @@ function releasePreflight(agent, transfers, catalog, release, posture) {
   }
   const packaged = postureCompatibility(release.darkmeshPostureStateFormat, posture.policy);
   const rollback = postureCompatibility(release.previousDarkmeshPostureStateFormat, posture.policy);
-  const assessment = (compatibility, statusCompatibility) => {
+  const configuredCatalogWork = catalog.sources?.some(source => source.state !== 'maintenance-unassigned');
+  const catalogCompatibility = formats => {
+    if (!Array.isArray(formats) || !configuredCatalogWork) return null;
+    return formats.length === 0 ? false : null;
+  };
+  const readsSchema = (accepted, schema) => Array.isArray(accepted) && accepted.length &&
+    accepted.every(item => Number.isSafeInteger(item) && item > 0) && Number.isSafeInteger(schema) && schema > 0
+    ? accepted.includes(schema) : null;
+  const configSchema = supervisorConfig.state === 'read' ? supervisorConfig.value.schema : null;
+  const assessment = (compatibility, checks) => {
     const blockers = [...reasons];
     const missing = [...unknown];
-    if (statusCompatibility === false) blockers.push('target-status-schemas-incompatible');
-    else if (statusCompatibility !== true) missing.push('target-status-compatibility-unverified');
+    for (const [kind, compatible] of Object.entries(checks)) {
+      if (compatible === false) blockers.push(`${kind}-incompatible`);
+      if (compatible === null) missing.push(`${kind}-compatibility-unverified`);
+    }
     if (compatibility === 'unsupported-atomic-posture-state') blockers.push(compatibility);
     return {
       state: blockers.length ? 'blocked-by-observed-evidence' : 'unverified',
@@ -271,8 +293,19 @@ function releasePreflight(agent, transfers, catalog, release, posture) {
     };
   };
   return {
-    packagedUpgrade: assessment(packaged, release.packagedStatusCompatibility),
-    previousDarkmeshRollback: assessment(rollback, null),
+    packagedUpgrade: assessment(packaged, {
+      'packaged-status': release.packagedStatusCompatibility ?? null,
+      'choam-offline-catalog': catalogCompatibility(release.choamOfflineCatalogFormats),
+      'supervisor-config': readsSchema(release.supervisorConfigSchemasAccepted, configSchema),
+    }),
+    previousDarkmeshRollback: assessment(rollback, { 'darkmesh-status': null }),
+    previousChoamRollback: assessment(null, {
+      'choam-offline-catalog': catalogCompatibility(release.previousChoamOfflineCatalogFormats),
+    }),
+    previousServerMonitorRollback: assessment(null, {
+      'darkmesh-status': readsSchema(release.previousMonitorStatusSchemasAccepted, networkReport.statusSchema),
+      'supervisor-config': readsSchema(release.previousSupervisorConfigSchemasAccepted, configSchema),
+    }),
   };
 }
 
@@ -345,7 +378,15 @@ export function doctorCommand() {
   const home = homedir();
   const support = join(home, 'Library', 'Application Support', 'ServerMonitor');
   const config = join(home, '.config', 'server-monitor');
-  const agent = supervisor(join(support, 'infrastructure-agent-status.json'), now);
+  const isolatedRoot = process.env.SERVERMONITOR_INFRASTRUCTURE_ROOT;
+  const supervisorConfig = !isolatedRoot || isAbsolute(isolatedRoot)
+    ? readObservation(join(isolatedRoot || config, 'infrastructure-agent.json')) : { state: 'invalid-path' };
+  const configuredStatusPath = supervisorConfig.value?.statusFile;
+  const defaultStatusPath = isolatedRoot ? join(isolatedRoot, 'status.json') : join(support, 'infrastructure-agent-status.json');
+  const statusPath = typeof configuredStatusPath === 'string' && configuredStatusPath.startsWith('~/')
+    ? join(home, configuredStatusPath.slice(2)) : configuredStatusPath ?? defaultStatusPath;
+  const agent = typeof statusPath === 'string' && isAbsolute(statusPath)
+    ? supervisor(statusPath, now) : { state: 'invalid-path' };
   const transfers = queues(join(config, 'transfers.json'), home, now);
   const catalog = catalogs(join(config, 'storage.json'), agent);
   const release = releases(join(config, 'versions.json'));
@@ -361,6 +402,6 @@ export function doctorCommand() {
     catalogs: catalog,
     releases: release,
     evidence: evidenceContract(now, networkReport, agent, transfers, storageReport, release),
-    releasePreflight: releasePreflight(agent, transfers, catalog, release, postureFiles(home)),
+    releasePreflight: releasePreflight(agent, transfers, catalog, release, postureFiles(home), networkReport, supervisorConfig),
   }, null, 2));
 }

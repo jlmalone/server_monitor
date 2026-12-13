@@ -204,6 +204,9 @@ The structured evidence fields and identity scopes are documented in the
 The release preflight reports observed upgrade and Darkmesh rollback blockers,
 including active transfers, unresolved runs, interrupted posture application,
 and an atomic posture document paired with a legacy split-format package.
+It also checks declared offline catalog and supervisor configuration support
+for the packaged release and the previous package pins. The earlier Server
+Monitor package is checked against the currently observed Darkmesh status schema.
 Treat a report without observed blockers as unverified. It does not approve
 an upgrade or establish compatibility with all persistent state.
 

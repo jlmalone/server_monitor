@@ -62,7 +62,7 @@ struct NetworkStatusWindow: View {
     }
     @ViewBuilder private var recoveryHistory: some View {
         if monitor.historyConfigured {
-            DisclosureGroup("Posture history", isExpanded: $historyExpanded) {
+            DisclosureGroup("Recovery history", isExpanded: $historyExpanded) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Button("Refresh history") { monitor.refreshHistory() }.disabled(monitor.historyLoading)
@@ -81,9 +81,15 @@ struct NetworkStatusWindow: View {
                         ForEach(Array(history.transitions.reversed())) { decision in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(decision.profile) · \(decision.state)").fontWeight(.medium)
+                                if let owner = decision.owner { Text("Owner \(owner)") }
                                 Text(decision.startedAt).foregroundStyle(.secondary)
+                                if let finished = decision.finishedAt { Text("Action finished \(finished)").foregroundStyle(.secondary) }
+                                if let observed = decision.observedAt { Text("Outcome observed \(observed)").foregroundStyle(.secondary) }
                                 if let generation = decision.targetGeneration { Text("Target policy generation \(generation)") }
                                 if let generation = decision.policyGeneration { Text("Policy generation \(generation) at decision") }
+                                if let digest = decision.policyDigest, digest.count == 64 {
+                                    Text("Policy digest \(digest)").font(.caption2).textSelection(.enabled)
+                                }
                                 if let attempt = decision.attempt { Text("Attempt \(attempt)") }
                                 if let reason = decision.reason { Text(reason) }
                                 if let duration = decision.elapsedMs { Text("Elapsed \(duration) ms") }

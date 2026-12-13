@@ -206,6 +206,8 @@ final class VersionMonitor: ObservableObject {
                 ? runningReleases["server-monitor"] : nil
             let checks = manifest == nil ? [] : [
                 StatusSchemaCheck("Packaged pair", published: packagedPublisher, accepted: packagedConsumer),
+                StatusSchemaCheck("Packaged Darkmesh → this app", published: packagedPublisher,
+                                  accepted: DarkmeshStatusMonitor.acceptedSchemas),
                 StatusSchemaCheck("Packaged Darkmesh → running Server Monitor", published: packagedPublisher,
                                   accepted: consumer?.darkmeshStatusSchemasAccepted),
                 StatusSchemaCheck("Running Darkmesh → packaged Server Monitor",

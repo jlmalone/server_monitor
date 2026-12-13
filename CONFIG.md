@@ -371,6 +371,8 @@ observations can supply `statusSchemasPublished` for Darkmesh or
 `darkmeshStatusSchemasAccepted` for Server Monitor as arrays of positive integers.
 Absent or ambiguous running observations show unknown. These checks cover
 status document decoding only.
+The packaged Darkmesh comparison with this app reads the same accepted
+schema list used by the app's live status decoder.
 
 Structured probes emit one JSON object with schema `1`, a `version`, and
 optional `sourceCommit` and `artifactSha256` values. Supply only independently

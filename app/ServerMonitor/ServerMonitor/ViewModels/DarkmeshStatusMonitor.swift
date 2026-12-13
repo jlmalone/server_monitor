@@ -12,6 +12,8 @@ import SwiftUI
 /// stays nil and the UI should render a "darkmesh not installed" hint.
 @MainActor
 final class DarkmeshStatusMonitor: ObservableObject {
+    nonisolated static let acceptedSchemas = [3, 4]
+
     @Published private(set) var status: DarkmeshStatus?
     @Published private(set) var lastReadAt: Date?
     @Published private(set) var fileMissing: Bool = false
@@ -70,9 +72,10 @@ final class DarkmeshStatusMonitor: ObservableObject {
             staleReason = nil
             schemaError = nil
 
-            guard decoded.schema == 3 || decoded.schema == 4 else {
+            guard let schema = decoded.schema, Self.acceptedSchemas.contains(schema) else {
                 status = nil
-                schemaError = "unsupported status schema \(decoded.schema.map(String.init) ?? "missing") (expected 3 or 4)"
+                let expected = Self.acceptedSchemas.map { String($0) }.joined(separator: ", ")
+                schemaError = "unsupported status schema \(decoded.schema.map(String.init) ?? "missing") (expected \(expected))"
                 return
             }
             guard let authoredAt = Self.parseTimestamp(decoded.timestamp) else {

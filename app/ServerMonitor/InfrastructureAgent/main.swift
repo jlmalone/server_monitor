@@ -49,12 +49,14 @@ private struct JobStatus: Encodable {
     let timedOut: Bool
     let runID: UUID?
     let terminationUncertain: Bool
+    let terminationReason: String?
     let admissionError: String?
 }
 
 private struct JobOwnership: Codable {
     let runID: UUID
     let startedAt: String
+    var terminationReason: String? = nil
 }
 
 private struct AgentStatus: Encodable {
@@ -517,12 +519,20 @@ private final class InfrastructureSupervisor {
                 self.activeJobProcesses.removeValue(forKey: job.id)
                 self.jobLastRun[job.id] = ISO8601DateFormatter().string(from: Date())
                 self.jobLastExit[job.id] = result.status
-                if !result.timedOut && !result.terminatedBySignal && !result.localGroupMayRemain &&
-                    !self.shuttingDown && result.status >= 0 &&
-                    self.jobOwnership[job.id]?.runID == run.runID {
-                    var cleared = self.jobOwnership
-                    cleared.removeValue(forKey: job.id)
-                    _ = self.persistJobOwnership(cleared)
+                if self.jobOwnership[job.id]?.runID == run.runID {
+                    var updated = self.jobOwnership
+                    if result.timedOut {
+                        updated[job.id]?.terminationReason = "Job exceeded its deadline"
+                    } else if result.localGroupMayRemain {
+                        updated[job.id]?.terminationReason = "Local process group may still contain live processes"
+                    } else if result.terminatedBySignal {
+                        updated[job.id]?.terminationReason = "Job leader exited after receiving a signal"
+                    } else if self.shuttingDown || result.status < 0 {
+                        updated[job.id]?.terminationReason = "Supervisor did not establish normal job completion"
+                    } else {
+                        updated.removeValue(forKey: job.id)
+                    }
+                    _ = self.persistJobOwnership(updated)
                 }
                 if result.timedOut { self.jobTimedOut.insert(job.id) } else { self.jobTimedOut.remove(job.id) }
                 self.log("job \(job.id) exited \(result.status)\(result.timedOut ? " (timeout)" : "")")
@@ -636,6 +646,9 @@ private final class InfrastructureSupervisor {
                       timedOut: jobTimedOut.contains(item.id),
                       runID: jobOwnership[item.id]?.runID,
                       terminationUncertain: jobOwnership[item.id] != nil && !activeJobIDs.contains(item.id),
+                      terminationReason: activeJobIDs.contains(item.id) ? nil : jobOwnership[item.id].map {
+                          $0.terminationReason ?? "The supervisor has no recorded completion for this run"
+                      },
                       admissionError: ownershipError ?? (
                           jobOwnership[item.id] == nil && jobOwnership.count >= scheduledJobLimit
                           ? "Scheduled job capacity is held by active or unresolved runs" : nil

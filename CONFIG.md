@@ -301,7 +301,10 @@ interrupting scheduled work; polling code never sends it.
 
 Scheduled jobs record a run ID before launch. A timeout, signal termination,
 or supervisor interruption can leave ownership unresolved. Status publishes
-`runID` and `terminationUncertain` and admission remains paused for that job.
+`runID`, `terminationUncertain`, and `terminationReason` while admission is
+paused for that job. The supervisor persists a known reason with the run ID.
+After interruption or when reading older ownership records, it reports that
+there is no recorded completion for the run.
 Each scheduled command starts in its own local process group. The supervisor
 signals the group while it can still identify the original leader and retains
 ownership if the group may still contain work after the leader exits.

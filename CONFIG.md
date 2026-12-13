@@ -338,7 +338,10 @@ the prior work has stopped before acknowledging the exact run ID.
 Set `maxScheduledStartsPerMinute` at the top level to limit admitted starts
 across scheduled jobs. The default is 60 and the accepted range is 1–120.
 Reservations are recorded before launch and survive supervisor restart.
-When the budget is exhausted, a job can try again at its next interval.
+When the budget is exhausted, a job keeps one pending request. The
+supervisor offers slots to the oldest eligible requests first. Later timer
+ticks coalesce while a job is waiting, and changing or removing a job
+discards its pending request.
 Status reports the limit and the number of reservations in the current
 60-second wall-clock window.
 

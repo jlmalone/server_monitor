@@ -65,6 +65,7 @@ private struct JobStatus: Encodable {
     let terminationUncertain: Bool
     let terminationReason: String?
     let admissionError: String?
+    let waitingForAdmission: Bool
 }
 
 private struct JobOwnership: Codable {
@@ -135,6 +136,7 @@ private final class InfrastructureSupervisor {
     private var jobTimers: [String: DispatchSourceTimer] = [:]
     private var jobTimerConfigs: [String: ScheduledJobConfig] = [:]
     private var jobTimerTokens: [String: UUID] = [:]
+    private var pendingJobIDs: [String] = []
     private struct PendingRestart {
         let token: UUID
         let work: DispatchWorkItem
@@ -282,6 +284,7 @@ private final class InfrastructureSupervisor {
             self.pathMonitor.cancel()
             self.jobTimers.values.forEach { $0.cancel() }
             self.jobTimers.removeAll()
+            self.pendingJobIDs.removeAll()
             self.jobTimerConfigs.removeAll()
             self.jobTimerTokens.removeAll()
             self.childRestarts.values.forEach { $0.work.cancel() }
@@ -328,6 +331,7 @@ private final class InfrastructureSupervisor {
             self.reloadConfiguration(force: false)
             self.detectNetworkChange()
             self.recycleUnresponsiveChildren()
+            self.drainScheduledJobs()
             if Date().timeIntervalSince(self.lastHeartbeatAt) >= 30 { self.writeStatus() }
         }
         timer.resume()
@@ -417,6 +421,7 @@ private final class InfrastructureSupervisor {
         }
 
         let desiredJobs = Dictionary(uniqueKeysWithValues: newConfig.scheduledJobs.map { ($0.id, $0) })
+        pendingJobIDs.removeAll { jobTimerConfigs[$0] != desiredJobs[$0] }
         for id in Array(jobTimers.keys) where jobTimerConfigs[id] != desiredJobs[id] {
             jobTimers.removeValue(forKey: id)?.cancel()
             jobTimerConfigs.removeValue(forKey: id)
@@ -428,6 +433,7 @@ private final class InfrastructureSupervisor {
     private func stopManagedWork() {
         jobTimers.values.forEach { $0.cancel() }
         jobTimers.removeAll()
+        pendingJobIDs.removeAll()
         jobTimerConfigs.removeAll()
         jobTimerTokens.removeAll()
         childRestarts.values.forEach { $0.work.cancel() }
@@ -527,12 +533,23 @@ private final class InfrastructureSupervisor {
                        leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             guard let self, self.jobTimerTokens[job.id] == token else { return }
-            self.run(job)
+            guard !self.activeJobIDs.contains(job.id), !self.pendingJobIDs.contains(job.id) else { return }
+            self.pendingJobIDs.append(job.id)
+            self.drainScheduledJobs()
         }
         timer.resume()
         jobTimers[job.id] = timer
         jobTimerConfigs[job.id] = job
         jobTimerTokens[job.id] = token
+    }
+
+    private func drainScheduledJobs() {
+        guard !shuttingDown, ownershipError == nil else { return }
+        for id in pendingJobIDs {
+            guard activeJobIDs.count < scheduledJobLimit,
+                  recentStarts(now: Date().timeIntervalSince1970).count < scheduledStartLimit else { break }
+            if let job = jobTimerConfigs[id] { run(job) }
+        }
     }
 
     private func run(_ job: ScheduledJobConfig) {
@@ -543,17 +560,22 @@ private final class InfrastructureSupervisor {
             return
         }
         guard activeJobIDs.count < scheduledJobLimit else { return }
+        if let previous = jobOwnership[job.id] {
+            guard job.acknowledgeUncertainRun == previous.runID else {
+                pendingJobIDs.removeAll { $0 == job.id }
+                return
+            }
+        } else {
+            guard jobOwnership.count < scheduledJobLimit else { return }
+        }
         guard let agent = Bundle.main.executableURL?.path, let command = resolvedCommand(job.command) else {
+            pendingJobIDs.removeAll { $0 == job.id }
             jobLastExit[job.id] = 127
             writeStatus()
             return
         }
-        if let previous = jobOwnership[job.id] {
-            guard job.acknowledgeUncertainRun == previous.runID else { return }
-        } else {
-            guard jobOwnership.count < scheduledJobLimit else { return }
-        }
         guard reserveScheduledStart() else { return }
+        pendingJobIDs.removeAll { $0 == job.id }
         var admitted = jobOwnership
         let timeout = job.timeoutSeconds ?? 300
         let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
@@ -616,6 +638,7 @@ private final class InfrastructureSupervisor {
                 if result.timedOut { self.jobTimedOut.insert(job.id) } else { self.jobTimedOut.remove(job.id) }
                 self.log("job \(job.id) exited \(result.status)\(result.timedOut ? " (timeout)" : "")")
                 self.writeStatus()
+                self.drainScheduledJobs()
             }
         }
     }
@@ -734,7 +757,8 @@ private final class InfrastructureSupervisor {
                           ? "Scheduled job capacity is held by active or unresolved runs"
                           : (jobOwnership[item.id] == nil && startsInWindow >= scheduledStartLimit
                              ? "Scheduled job start budget is exhausted" : nil)
-                      ))
+                      ),
+                      waitingForAdmission: pendingJobIDs.contains(item.id))
         }
         let removedJobs = jobOwnership.filter { !desiredJobIDs.contains($0.key) }
         let report = AgentStatus(

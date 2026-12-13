@@ -39,6 +39,7 @@ private struct AgentConfig: Decodable {
     let persistentChildren: [ManagedChildConfig]
     let scheduledJobs: [ScheduledJobConfig]
     let maxScheduledJobsInFlight: Int?
+    let maxScheduledStartsPerMinute: Int?
     let watchNetworkChanges: Bool?
     let watchPaths: [String]?
     let statusFile: String?
@@ -81,6 +82,8 @@ private struct AgentStatus: Encodable {
     let scheduledJobs: [JobStatus]
     let scheduledJobLimit: Int
     let scheduledJobSlotsHeld: Int
+    let scheduledStartLimit: Int
+    let scheduledStartsInWindow: Int
     let removedJobHolds: [String: UUID]
     let removedJobOwnership: [String: JobOwnership]
 }
@@ -120,6 +123,7 @@ private final class InfrastructureSupervisor {
     private let defaultStatusURL: URL
     private var ownershipLock: Int32 = -1
     private var jobOwnership: [String: JobOwnership] = [:]
+    private var scheduledStarts: [Double] = []
     private var ownershipError: String?
 
     private var config: AgentConfig?
@@ -184,6 +188,49 @@ private final class InfrastructureSupervisor {
     }
 
     private var scheduledJobLimit: Int { config?.maxScheduledJobsInFlight ?? 4 }
+    private var scheduledStartLimit: Int { config?.maxScheduledStartsPerMinute ?? 60 }
+    private var startsURL: URL {
+        ownershipURL.deletingLastPathComponent().appendingPathComponent("scheduled-job-starts.json")
+    }
+
+    private func recentStarts(now: Double) -> [Double] {
+        scheduledStarts.filter { now - $0 < 60 }
+    }
+
+    private func loadScheduledStarts() throws {
+        let fd = Darwin.open(startsURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0, errno == ENOENT { return }
+        guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              let bytes = try handle.read(upToCount: 8193), bytes.count <= 8192 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let starts = try decoder.decode([Double].self, from: bytes)
+        guard starts.count <= 120, starts.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        scheduledStarts = starts
+    }
+
+    private func reserveScheduledStart() -> Bool {
+        let now = Date().timeIntervalSince1970
+        let recent = recentStarts(now: now)
+        guard recent.count < scheduledStartLimit else { return false }
+        do {
+            let updated = recent + [now]
+            try encoder.encode(updated).write(to: startsURL, options: .atomic)
+            scheduledStarts = updated
+            return true
+        } catch {
+            ownershipError = "Scheduled job start history could not be written"
+            log("Scheduled job start history could not be written")
+            writeStatus()
+            return false
+        }
+    }
 
     private func loadJobOwnership() {
         let directory = ownershipURL.deletingLastPathComponent()
@@ -206,8 +253,9 @@ private final class InfrastructureSupervisor {
             } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
                 jobOwnership = [:]
             }
+            try loadScheduledStarts()
         } catch {
-            ownershipError = "Scheduled job ownership history could not be read"
+            ownershipError = "Scheduled job ownership or start history could not be read"
         }
         if let ownershipError { log(ownershipError) }
     }
@@ -325,6 +373,9 @@ private final class InfrastructureSupervisor {
         guard Set(jobIDs).count == jobIDs.count else { throw invalid("duplicate scheduled job id") }
         guard candidate.maxScheduledJobsInFlight.map({ (1...32).contains($0) }) ?? true else {
             throw invalid("maxScheduledJobsInFlight must be between 1 and 32")
+        }
+        guard candidate.maxScheduledStartsPerMinute.map({ (1...120).contains($0) }) ?? true else {
+            throw invalid("maxScheduledStartsPerMinute must be between 1 and 120")
         }
         guard candidate.persistentChildren.allSatisfy({
             !$0.id.isEmpty && !$0.command.isEmpty && ($0.restartDelaySeconds ?? 10) >= 1
@@ -502,6 +553,7 @@ private final class InfrastructureSupervisor {
         } else {
             guard jobOwnership.count < scheduledJobLimit else { return }
         }
+        guard reserveScheduledStart() else { return }
         var admitted = jobOwnership
         let timeout = job.timeoutSeconds ?? 300
         let deadline = DispatchTime.now() + .milliseconds(max(1, Int(timeout * 1_000)))
@@ -666,6 +718,7 @@ private final class InfrastructureSupervisor {
         let desiredJobs = config?.scheduledJobs ?? []
         let desiredJobIDs = Set(desiredJobs.map(\.id))
         let drainingJobs = activeJobConfigs.values.filter { !desiredJobIDs.contains($0.id) }.sorted { $0.id < $1.id }
+        let startsInWindow = recentStarts(now: Date().timeIntervalSince1970).count
         let jobReports = (desiredJobs + drainingJobs).map { item in
             JobStatus(id: item.id, intervalSeconds: item.intervalSeconds,
                       running: activeJobIDs.contains(item.id),
@@ -678,7 +731,9 @@ private final class InfrastructureSupervisor {
                       },
                       admissionError: ownershipError ?? (
                           jobOwnership[item.id] == nil && jobOwnership.count >= scheduledJobLimit
-                          ? "Scheduled job capacity is held by active or unresolved runs" : nil
+                          ? "Scheduled job capacity is held by active or unresolved runs"
+                          : (jobOwnership[item.id] == nil && startsInWindow >= scheduledStartLimit
+                             ? "Scheduled job start budget is exhausted" : nil)
                       ))
         }
         let removedJobs = jobOwnership.filter { !desiredJobIDs.contains($0.key) }
@@ -690,6 +745,8 @@ private final class InfrastructureSupervisor {
             scheduledJobs: jobReports,
             scheduledJobLimit: scheduledJobLimit,
             scheduledJobSlotsHeld: jobOwnership.count,
+            scheduledStartLimit: scheduledStartLimit,
+            scheduledStartsInWindow: startsInWindow,
             removedJobHolds: removedJobs.mapValues(\.runID),
             removedJobOwnership: removedJobs
         )

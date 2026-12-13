@@ -335,6 +335,13 @@ been removed and its hold remains.
 To acknowledge a removed job's hold, restore its configuration and verify
 the prior work has stopped before acknowledging the exact run ID.
 
+Set `maxScheduledStartsPerMinute` at the top level to limit admitted starts
+across scheduled jobs. The default is 60 and the accepted range is 1–120.
+Reservations are recorded before launch and survive supervisor restart.
+When the budget is exhausted, a job can try again at its next interval.
+Status reports the limit and the number of reservations in the current
+60-second wall-clock window.
+
 Scheduled jobs can set `cpuLimitSeconds` (1–86400) and `openFileLimit`
 (32–65536). The operating system applies these as per-process ceilings inherited
 by local descendants. The wall-clock deadline starts at admission, including

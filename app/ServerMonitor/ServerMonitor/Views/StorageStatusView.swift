@@ -412,6 +412,14 @@ enum OfflineCatalogCLI {
     }
 }
 
+enum CatalogCopyFilter: String, CaseIterable, Hashable, Identifiable {
+    case all = "Any number of copies"
+    case oneLocation = "One known location"
+    case oneDevice = "All known locations on one mapped drive"
+
+    var id: Self { self }
+}
+
 /// Read-only adapters: existing FTS index, Sietch location registry, or streamed local TSV.
 enum CatalogReader {
     private struct OfflinePage: Decodable {
@@ -421,7 +429,7 @@ enum CatalogReader {
 
     private static let queryLock = NSLock()
     static func read(_ source: StorageConfiguration.Catalog, query: String, mode: String, cursor: Int64,
-                     expectedRevision: String? = nil) throws -> CatalogPage {
+                     expectedRevision: String? = nil, copies: CatalogCopyFilter = .all) throws -> CatalogPage {
         guard queryLock.try() else { throw failure("A previous query is finishing. Try again shortly.") }
         defer { queryLock.unlock() }
         if source.kind == "flatFile" { return try flat(source, query: query, cursor: cursor) }
@@ -459,6 +467,32 @@ enum CatalogReader {
                 return "(\(sql(scope[0])),\(sql(scope[1])),\(sql(device.uuidString.lowercased())))"
             }.joined(separator: ",")
             let deviceRows = deviceBindings.isEmpty ? "SELECT NULL,NULL,NULL WHERE 0" : "VALUES " + deviceBindings
+            let copyCondition: String
+            switch copies {
+            case .all:
+                copyCondition = "1"
+            case .oneLocation:
+                copyCondition = """
+                    NOT EXISTS (
+                        SELECT 1 FROM offline_locations m
+                        JOIN offline_roots mr ON mr.origin=m.origin AND mr.root=m.root AND mr.withdrawn=0
+                        WHERE m.sha256=l.sha256 AND m.rowid<>l.rowid
+                    )
+                    """
+            case .oneDevice:
+                copyCondition = """
+                    EXISTS (
+                        SELECT 1 FROM device_roots own
+                        WHERE own.origin=lower(l.origin) AND own.root=lower(l.root)
+                          AND NOT EXISTS (
+                            SELECT 1 FROM offline_locations m
+                            JOIN offline_roots mr ON mr.origin=m.origin AND mr.root=m.root AND mr.withdrawn=0
+                            LEFT JOIN device_roots d ON d.origin=lower(m.origin) AND d.root=lower(m.root)
+                            WHERE m.sha256=l.sha256 AND (d.device IS NULL OR d.device<>own.device)
+                          )
+                    )
+                    """
+            }
             func offlineStatement(_ filter: String) -> String {
                 """
                 WITH device_roots(origin,root,device) AS (\(deviceRows)),
@@ -467,7 +501,8 @@ enum CatalogReader {
                        l.size, l.sha256 AS cid, r.observed_at AS date, l.verified_at AS verifiedAt, r.exchanged_at AS exchangedAt,
                        CASE WHEN length(l.path) <= 4096 THEN lower(l.origin) || '/' || lower(l.root) END AS catalogScope
                 FROM offline_locations l JOIN offline_roots r ON r.origin=l.origin AND r.root=l.root
-                WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND \(filter) ORDER BY l.rowid LIMIT 51
+                WHERE l.rowid > \(cursor) AND r.withdrawn=0 AND (\(filter)) AND (\(copyCondition))
+                ORDER BY l.rowid LIMIT 51
                 ),
                 content AS (SELECT DISTINCT cid FROM page),
                 copy_totals AS (
@@ -539,7 +574,7 @@ enum CatalogReader {
             guard let result = try decoder.decode([OfflinePage].self, from: run.data).first else {
                 throw failure("Catalog revision was unavailable.")
             }
-            let identity = try JSONEncoder().encode([source.path, query, mode, deviceBindings, result.revision])
+            let identity = try JSONEncoder().encode([source.path, query, mode, copies.rawValue, deviceBindings, result.revision])
             let token = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
             if let expectedRevision, expectedRevision != token {
                 throw failure("The catalog changed. Start the search again.")
@@ -690,6 +725,7 @@ final class CatalogSearchModel: ObservableObject {
     @Published var selected = ""
     @Published var query = ""
     @Published var mode = "Name / path"
+    @Published var copyFilter: CatalogCopyFilter = .all
     @Published var hits: [CatalogHit] = []
     @Published var busy = false
     @Published var note = "Search the existing index. No catalog rebuild or file scan runs automatically."
@@ -703,6 +739,7 @@ final class CatalogSearchModel: ObservableObject {
     private var activeQuery = ""
     private var activeMode = ""
     private var activeSource = ""
+    private var activeCopyFilter: CatalogCopyFilter = .all
 
     init() { selected = sources.first?.id ?? "" }
     func invalidate() {
@@ -742,10 +779,12 @@ final class CatalogSearchModel: ObservableObject {
         guard !busy, let source = sources.first(where: { $0.id == selected }) else { return }
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 512, !text.contains("\0") else { note = "Enter 1 to 512 bytes of search text."; return }
-        let continuing = next && activeQuery == text && activeSource == selected && activeMode == mode
+        let copies = source.kind == "offlineCatalog" ? copyFilter : .all
+        let continuing = next && activeQuery == text && activeSource == selected && activeMode == mode &&
+            activeCopyFilter == copies
         let start = continuing ? cursor : 0
         let expectedRevision = continuing ? revisionToken : nil
-        activeQuery = text; activeSource = selected; activeMode = mode
+        activeQuery = text; activeSource = selected; activeMode = mode; activeCopyFilter = copies
         resetVerification()
         busy = true; hits = []; more = false
         let token = UUID(); generation = token
@@ -753,7 +792,7 @@ final class CatalogSearchModel: ObservableObject {
         Task.detached { [weak self] in
             let result = Result {
                 try CatalogReader.read(source, query: text, mode: searchMode, cursor: start,
-                                       expectedRevision: expectedRevision)
+                                       expectedRevision: expectedRevision, copies: copies)
             }
             await MainActor.run { [weak self] in
                 guard let self, self.generation == token else { return }
@@ -943,6 +982,12 @@ struct StorageStatusWindow: View {
                         }.frame(width: 180)
                     }
                 }.disabled(search.busy)
+                if selectedKind == "offlineCatalog" {
+                    Picker("Catalog copies", selection: $search.copyFilter) {
+                        ForEach(CatalogCopyFilter.allCases) { filter in Text(filter.rawValue).tag(filter) }
+                    }
+                    .disabled(search.busy)
+                }
                 if let issue = maintenanceIssue {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(issue.title)
@@ -996,10 +1041,12 @@ struct StorageStatusWindow: View {
         .onAppear { refreshMaintenanceStatus() }
         .onChange(of: search.selected) { _ in
             search.mode = "Name / path"
+            search.copyFilter = .all
             search.invalidate()
             refreshMaintenanceStatus()
         }
         .onChange(of: search.mode) { _ in search.invalidate() }
+        .onChange(of: search.copyFilter) { _ in search.invalidate() }
         .onChange(of: search.query) { _ in search.invalidate() }
     }
 

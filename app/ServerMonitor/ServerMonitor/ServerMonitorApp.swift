@@ -93,61 +93,65 @@ private struct StatusPopoverContent: View {
     let openNetwork: () -> Void
     let openStorage: () -> Void
 
+
     var body: some View {
         VStack(spacing: 0) {
-            DarkmeshStatusView(monitor: darkmesh, protection: protection)
+            HStack(spacing: 12) {
+                ConsoleTitle("Server Monitor", symbol: "server.rack")
+                Spacer()
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(monitor.totalCount == 0 ? "No enabled services" : "\(monitor.runningCount) of \(monitor.totalCount) running")
+                        .font(.headline.monospacedDigit())
+                    if let date = monitor.lastUpdate {
+                        Text("Checked \(date, style: .time)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Button(action: monitor.refreshServiceStatuses) {
+                    Label("Refresh services", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                }.help("Refresh services")
+            }.padding(16)
             Divider()
-            WorkerStatusView(monitor: worker)
-            if lidSleep.isLaptop {
-                Divider()
-                LidSleepView(monitor: lidSleep)
+            HStack(spacing: 8) {
+                destination("Network", "network", openNetwork)
+                destination("Storage", "internaldrive", openStorage)
+                destination("Manager", "arrow.left.arrow.right", openManager)
+            }.padding(12)
+            ScrollView {
+                VStack(spacing: 12) {
+                    DarkmeshStatusView(monitor: darkmesh, protection: protection).consoleSurface()
+                    VStack(spacing: 0) {
+                        WorkerStatusView(monitor: worker)
+                        if lidSleep.isLaptop {
+                            Divider()
+                            LidSleepView(monitor: lidSleep)
+                        }
+                        Divider()
+                        Label(storage.localFree.map { "\(StorageDrive.bytes($0)) free" } ?? "Free space unavailable",
+                              systemImage: "internaldrive")
+                            .font(.callout.monospacedDigit())
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                    }.consoleSurface()
+                    TransfersView(monitor: transfers, actions: transferActions).consoleSurface()
+                    MenuBarView(monitor: monitor).consoleSurface()
+                    VersionsView(monitor: versions).consoleSurface()
+                }.padding(.horizontal, 12).padding(.bottom, 12)
             }
             Divider()
-            TransfersView(monitor: transfers, actions: transferActions)
             HStack {
-                Label(storage.localFree.map { "\(StorageDrive.bytes($0)) free" } ?? "Free space unavailable", systemImage: "internaldrive")
-                    .font(.caption).monospacedDigit()
+                Button(action: openSettings) { Label("Manage Services", systemImage: "slider.horizontal.3") }
                 Spacer()
-                Button("Storage Status…", action: openStorage).buttonStyle(.borderless).font(.caption)
-            }.padding(.horizontal).padding(.vertical, 6)
-            HStack {
-                Button(action: openNetwork) { Label("Network Status…", systemImage: "point.3.connected.trianglepath.dotted").font(.caption) }
-                    .buttonStyle(.borderless)
-                Spacer()
-                Button(action: openManager) {
-                    Label("Manager…", systemImage: "rectangle.split.2x1")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .padding(.horizontal)
-                .padding(.bottom, 4)
-            }
-            Divider()
-            MenuBarView(monitor: monitor)
-
-            Divider()
-            VersionsView(monitor: versions)
-
-            Divider()
-
-            HStack {
-                Button(action: openSettings) {
-                    Label("Manage Services", systemImage: "gearshape")
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal)
-
-                Spacer()
-
-                Button("Quit") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal)
-            }
-            .padding(.vertical, 8)
+                Button("Quit") { NSApplication.shared.terminate(nil) }.buttonStyle(.borderless)
+            }.padding(14)
         }
-        .frame(width: 320)
+        .frame(width: 420)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func destination(_ title: String, _ icon: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon).font(.callout.weight(.medium))
+                .frame(maxWidth: .infinity).padding(.vertical, 4)
+        }.buttonStyle(.bordered)
     }
 }
 
@@ -242,8 +246,8 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
             popover.performClose(sender)
         } else {
             loadPopoverContent()
-            let fitting = popover.contentViewController?.view.fittingSize ?? NSSize(width: 320, height: 640)
-            popover.contentSize = NSSize(width: 320, height: min(max(fitting.height, 420), 760))
+            let available = button.window?.screen?.visibleFrame.height ?? 800
+            popover.contentSize = NSSize(width: 420, height: min(760, available - 42))
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }
@@ -374,9 +378,9 @@ private final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDe
                 rootView: SettingsView(monitor: monitor, backgroundService: backgroundService)
             )
             let window = NSWindow(contentViewController: controller)
-            window.title = "Settings"
-            window.setContentSize(NSSize(width: 500, height: 400))
-            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.title = "Manage Services"
+            window.setContentSize(NSSize(width: 680, height: 520))
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()

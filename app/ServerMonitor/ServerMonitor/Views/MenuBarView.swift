@@ -1,190 +1,99 @@
 import SwiftUI
 
+struct ConsoleTitle: View {
+    let title: String
+    let symbol: String
+
+    init(_ title: String, symbol: String) {
+        self.title = title
+        self.symbol = symbol
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).font(.title3.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 34, height: 34)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            Text(title).font(.system(.title3, design: .rounded).weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
+extension View {
+    func consoleSurface() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5).allowsHitTesting(false))
+    }
+}
+
 struct MenuBarView: View {
     @ObservedObject var monitor: ServiceMonitor
-    
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Header
+        VStack(spacing: 0) {
             HStack {
-                Text("Server Monitor")
-                    .font(.headline)
+                Label("Services", systemImage: "server.rack").font(.headline)
                 Spacer()
-                Text("\(monitor.runningCount)/\(monitor.totalCount)")
-                    .font(.caption)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(monitor.overallStatus == .running ? Color.green.opacity(0.2) : Color.red.opacity(0.2))
-                    .foregroundColor(monitor.overallStatus == .running ? .green : .red)
-                    .cornerRadius(4)
+                Menu("Bulk Actions") {
+                    Button("Start All Enabled", action: monitor.startAll)
+                        .disabled(monitor.runningCount == monitor.totalCount)
+                    Button("Restart All Enabled", action: monitor.restartAll)
+                        .disabled(monitor.totalCount == 0)
+                    Divider()
+                    Button("Stop All Running", role: .destructive, action: monitor.stopAll)
+                        .disabled(!monitor.services.contains { $0.status == .running })
+                }.fixedSize()
+            }.padding(12)
+            if monitor.services.isEmpty {
+                Text("Choose Manage Services to add your first service.")
+                    .foregroundStyle(.secondary).padding(.bottom, 16)
             }
-            .padding(.horizontal)
-            .padding(.vertical, 10)
-            
-            if let lastUpdate = monitor.lastUpdate {
-                Text("Updated \(lastUpdate, style: .relative) ago")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal)
-                    .padding(.bottom, 8)
+            ForEach(monitor.services) { service in
+                Divider().padding(.leading, 14)
+                ServiceRowView(service: service, monitor: monitor)
             }
-            
-            Divider()
-            
-            // Services list
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(monitor.services) { service in
-                        ServiceRowView(service: service, monitor: monitor)
-                    }
-                }
-            }
-            .frame(maxHeight: 300)
-            
-            Divider()
-            
-            // Bulk actions
-            HStack(spacing: 12) {
-                Button(action: { monitor.startAll() }) {
-                    Label("Start All", systemImage: "play.fill")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .disabled(monitor.overallStatus == .running)
-                
-                Button(action: { monitor.stopAll() }) {
-                    Label("Stop All", systemImage: "stop.fill")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .disabled(monitor.runningCount == 0)
-                
-                Button(action: { monitor.restartAll() }) {
-                    Label("Restart All", systemImage: "arrow.clockwise")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            
-            Divider()
-            
-            // Footer actions
-            HStack {
-                Button(action: { monitor.refreshServiceStatuses() }) {
-                    Label("Refresh Service Status", systemImage: "arrow.triangle.2.circlepath")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                
-                Spacer()
-                
-                Button("Refresh") {
-                    monitor.checkAllServices()
-                }
-                .buttonStyle(.borderless)
-                
-                Button("Quit") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .buttonStyle(.borderless)
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 10)
         }
-        .frame(width: 320)
     }
 }
 
 struct ServiceRowView: View {
     let service: Service
     @ObservedObject var monitor: ServiceMonitor
-    @State private var isHovering = false
-    
-    var body: some View {
-        HStack(spacing: 12) {
-            // Status indicator
-            Circle()
-                .fill(service.status.color)
-                .frame(width: 10, height: 10)
-            
-            // Service info
-            VStack(alignment: .leading, spacing: 2) {
-                Text(service.name)
-                    .font(.system(size: 13, weight: .medium))
-                
-                HStack(spacing: 8) {
-                    if let pid = service.pid {
-                        Text("PID: \(pid)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    if let port = service.port {
-                        Text(":\(port)")
-                            .font(.caption)
-                            .foregroundColor(.blue)
-                    }
-                    
-                    if service.status == .stopped {
-                        Text("Stopped")
-                            .font(.caption)
-                            .foregroundColor(.red)
-                    }
-                    
-                    if let error = service.errorMessage {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundColor(.red)
-                    }
-                }
-            }
-            
-            Spacer()
-            
-            // Control buttons (always visible on hover)
-            if isHovering {
-                HStack(spacing: 4) {
-                    if service.status == .running {
-                        Button(action: { monitor.stopService(service) }) {
-                            Image(systemName: "stop.fill")
-                                .font(.caption)
-                                .foregroundColor(.red)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Stop")
-                        
-                        Button(action: { monitor.restartService(service) }) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption)
-                                .foregroundColor(.orange)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Restart")
-                    } else {
-                        Button(action: { monitor.startService(service) }) {
-                            Image(systemName: "play.fill")
-                                .font(.caption)
-                                .foregroundColor(.green)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Start")
-                    }
-                }
-            }
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(isHovering ? Color.gray.opacity(0.1) : Color.clear)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) {
-                isHovering = hovering
-            }
-        }
-    }
-}
 
-#Preview {
-    MenuBarView(monitor: ServiceMonitor())
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: service.status.icon).foregroundStyle(service.status.color)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(service.name).font(.body.weight(.medium))
+                HStack {
+                    Text(service.status.rawValue.capitalized)
+                    if service.enabled == false { Text("Disabled") }
+                    if let port = service.port { Text(":\(port)") }
+                    if let pid = service.pid { Text("PID \(pid)") }
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if let error = service.errorMessage {
+                    Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                }
+            }
+            Spacer(minLength: 4)
+            if service.status == .running {
+                control("Restart", "arrow.clockwise") { monitor.restartService(service) }
+                control("Stop", "stop.fill") { monitor.stopService(service) }
+            } else {
+                control("Start", "play.fill") { monitor.startService(service) }
+            }
+        }.padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    private func control(_ title: String, _ icon: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).frame(width: 18, height: 20)
+        }.buttonStyle(.bordered).help(title).accessibilityLabel("\(title) \(service.name)")
+    }
 }

@@ -13,7 +13,7 @@ struct WorkerStatusView: View {
             HStack {
                 Image(systemName: monitor.running ? "cpu.fill" : "cpu")
                     .foregroundColor(monitor.headlineColor)
-                Text("Worker (this Mac)")
+                Text("Local worker")
                     .font(.headline)
                 Spacer()
                 Text(monitor.headline)
@@ -54,13 +54,13 @@ struct WorkerStatusView: View {
             }
         }
         .padding(.horizontal)
-        .padding(.vertical, 6)
+        .padding(.vertical, 12)
     }
 }
 
 #Preview {
     WorkerStatusView(monitor: WorkerStatusMonitor(pollInterval: 60))
-        .frame(width: 320)
+        .frame(width: 396)
 }
 
 /// Compact "Transfers" panel: active file transfers (per item: title, %, rate,
@@ -141,7 +141,7 @@ struct TransfersView: View {
             }
         }
         .padding(.horizontal)
-        .padding(.vertical, 6)
+        .padding(.vertical, 12)
         // Repoll the moment the menu opens so the panel shows current progress, not
         // the last (up to a minute old) timer snapshot.
         .onAppear { monitor.refresh() }
@@ -223,7 +223,7 @@ struct TransfersView: View {
 
 #Preview {
     TransfersView(monitor: TransfersMonitor(), actions: TransferActionsModel())
-        .frame(width: 320)
+        .frame(width: 396)
 }
 
 // MARK: - Transfer History window
@@ -271,13 +271,15 @@ struct TransferHistoryWindow: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
+                ConsoleTitle("Manager", symbol: "folder")
+                Divider().frame(height: 24).padding(.horizontal, 6)
                 ForEach(TransferWorkspaceTab.allCases) { tab in
                     Button {
                         selectedTab = tab
                     } label: {
                         Label(tab.title, systemImage: tab.systemImage)
-                            .font(.callout)
+                            .font(.callout.weight(selectedTab == tab ? .semibold : .regular))
                             .frame(maxWidth: .infinity)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 7)
@@ -292,7 +294,8 @@ struct TransferHistoryWindow: View {
                     .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
                 }
             }
-            .padding(8)
+            .padding(12)
+            .background(.regularMaterial)
 
             Divider()
             selectedContent

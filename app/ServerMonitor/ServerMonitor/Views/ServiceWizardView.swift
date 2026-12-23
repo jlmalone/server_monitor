@@ -13,6 +13,12 @@ struct ServiceWizardView: View {
     @State private var path = ""
     @State private var portStr = ""
     @State private var healthUrl = ""
+    private struct Argument: Identifiable {
+        let id = UUID()
+        var value: String
+    }
+    @State private var arguments: [Argument] = []
+    @State private var saveError: String?
     @State private var command = ""
     @State private var enabled = true
     @State private var keepAlive = true
@@ -27,7 +33,8 @@ struct ServiceWizardView: View {
             _path = State(initialValue: service.path ?? "")
             _portStr = State(initialValue: service.port.map { String($0) } ?? "")
             _healthUrl = State(initialValue: service.healthCheckURL ?? "")
-            _command = State(initialValue: service.command?.joined(separator: " ") ?? "")
+            _command = State(initialValue: service.command?.first ?? "")
+            _arguments = State(initialValue: (service.command ?? []).dropFirst().map { Argument(value: $0) })
             _enabled = State(initialValue: service.enabled ?? true)
             _keepAlive = State(initialValue: service.keepAlive ?? true)
         }
@@ -35,76 +42,90 @@ struct ServiceWizardView: View {
     
     var body: some View {
         VStack(spacing: 16) {
-            // Header
-            Text(isEditMode ? "Edit Service" : "Add Service")
-                .font(.headline)
-                .padding(.top)
-            
+            ConsoleTitle(isEditMode ? "Edit Service" : "Add Service", symbol: "terminal")
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top)
             Divider()
-            
-            // Form fields with proper labels
-            VStack(alignment: .leading, spacing: 12) {
-                // Name
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Name").font(.caption).foregroundColor(.secondary)
-                    TextField("My App", text: $name)
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                        .disabled(isEditMode)
-                }
-                
-                // Working Directory
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Working Directory").font(.caption).foregroundColor(.secondary)
-                    HStack {
-                        TextField("/path/to/project", text: $path)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Name
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Name").font(.callout.weight(.medium))
+                        TextField("My App", text: $name)
                             .textFieldStyle(RoundedBorderTextFieldStyle())
-                        Button("Browse...") {
-                            browseForFolder()
+                            .disabled(isEditMode)
+                    }
+
+                    // Working Directory
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Working Directory").font(.callout.weight(.medium))
+                        HStack {
+                            TextField("/path/to/project", text: $path)
+                                .textFieldStyle(RoundedBorderTextFieldStyle())
+                            Button("Browse…") {
+                                browseForFolder()
+                            }
                         }
                     }
-                }
-                
-                // Command
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Command").font(.caption).foregroundColor(.secondary)
-                    TextField("npm run dev", text: $command)
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                }
-                
-                // Port and Health Check in HStack
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Port").font(.caption).foregroundColor(.secondary)
-                        TextField("3000", text: $portStr)
-                            .textFieldStyle(RoundedBorderTextFieldStyle())
-                            .frame(width: 80)
-                            .onChange(of: portStr) { newValue in
-                                let filtered = newValue.filter { "0123456789".contains($0) }
-                                if filtered != newValue {
-                                    portStr = filtered
-                                }
+
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Executable").font(.headline)
+                        TextField("/usr/bin/env", text: $command).accessibilityLabel("Executable")
+                        HStack {
+                            Text("Arguments").font(.headline)
+                            Spacer()
+                            Button("Add Argument") { arguments.append(Argument(value: "")) }
+                        }
+                        Text("Use one field per argument. Spaces and empty fields are preserved.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        ForEach($arguments) { $argument in
+                            HStack {
+                                TextField("Argument", text: $argument.value)
+                                Button {
+                                    arguments.removeAll { $0.id == argument.id }
+                                } label: { Label("Remove argument", systemImage: "minus.circle").labelStyle(.iconOnly) }
                             }
+                        }
+                    }.textFieldStyle(.roundedBorder)
+                    Divider()
+                    // Port and Health Check in HStack
+                    HStack(spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Port").font(.callout.weight(.medium))
+                            TextField("3000", text: $portStr)
+                                .textFieldStyle(RoundedBorderTextFieldStyle())
+                                .frame(width: 80)
+                                .onChange(of: portStr) { newValue in
+                                    let filtered = newValue.filter { "0123456789".contains($0) }
+                                    if filtered != newValue {
+                                        portStr = filtered
+                                    }
+                                }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Health Check URL").font(.callout.weight(.medium))
+                            TextField("auto: http://localhost:PORT", text: $healthUrl)
+                                .textFieldStyle(RoundedBorderTextFieldStyle())
+                        }
                     }
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Health Check URL").font(.caption).foregroundColor(.secondary)
-                        TextField("auto: http://localhost:PORT", text: $healthUrl)
-                            .textFieldStyle(RoundedBorderTextFieldStyle())
+
+                    Divider()
+
+                    // Options
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Options").font(.callout.weight(.medium))
+                        Toggle("Enabled", isOn: $enabled)
+                        Toggle("Keep Alive (restart on crash)", isOn: $keepAlive)
                     }
                 }
-                
-                Divider()
-                
-                // Options
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Options").font(.caption).foregroundColor(.secondary)
-                    Toggle("Enabled", isOn: $enabled)
-                    Toggle("Keep Alive (restart on crash)", isOn: $keepAlive)
-                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 4)
             }
-            .padding(.horizontal)
-            
-            Spacer()
+            if let saveError {
+                Label(saveError, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red).padding(.horizontal).fixedSize(horizontal: false, vertical: true)
+            }
             
             // Buttons
             Divider()
@@ -125,7 +146,7 @@ struct ServiceWizardView: View {
             }
             .padding()
         }
-        .frame(width: 500, height: 420)
+        .frame(width: 560, height: 580)
     }
     
     private var isFormValid: Bool {
@@ -154,26 +175,32 @@ struct ServiceWizardView: View {
         return "vision.salient.\(safeName)"
     }
     
-    private func parseCommand(_ cmd: String) -> [String] {
-        // Simple space-based splitting for now
-        cmd.components(separatedBy: " ").filter { !$0.isEmpty }
-    }
-    
     private func saveService() {
+        do {
+            try persistService()
+            presentationMode.wrappedValue.dismiss()
+        } catch {
+            saveError = error.localizedDescription
+        }
+    }
+
+    private func persistService() throws {
+        let invocation = [command] + arguments.map(\.value)
         let port = Int(portStr)
-        let healthCheck = healthUrl.isEmpty ? (port.map { "http://localhost:\($0)" } ?? nil) : healthUrl
+        let healthCheck = healthUrl.isEmpty && editingService?.port == port && editingService != nil
+            ? nil : (healthUrl.isEmpty ? port.map { "http://localhost:\($0)" } : healthUrl)
         
         if isEditMode, let existing = editingService {
             // Update existing service
             var updated = existing
             updated.path = path
-            updated.command = parseCommand(command)
+            updated.command = invocation
             updated.port = port
             updated.healthCheckURL = healthCheck
             updated.enabled = enabled
             updated.keepAlive = keepAlive
             
-            monitor.update(service: updated)
+            try monitor.update(service: updated)
         } else {
             // Create new service
             let identifier = generateIdentifier(name)
@@ -185,15 +212,13 @@ struct ServiceWizardView: View {
                 healthCheckURL: healthCheck,
                 critical: true,
                 path: path,
-                command: parseCommand(command),
+                command: invocation,
                 enabled: enabled,
                 keepAlive: keepAlive
             )
             
-            monitor.add(service: newService)
+            try monitor.add(service: newService)
         }
-        
-        presentationMode.wrappedValue.dismiss()
     }
 }
 

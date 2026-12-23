@@ -41,13 +41,13 @@ struct DarkmeshStatusView: View {
             integritySection
         }
         .padding(.horizontal)
-        .padding(.vertical, 6)
+        .padding(.vertical, 12)
     }
 
     @ViewBuilder
     private var header: some View {
         HStack {
-            Text("VPN Protection")
+            Label("VPN Protection", systemImage: "shield")
                 .font(.headline)
             Spacer()
             if let s = monitor.status {
@@ -64,7 +64,7 @@ struct DarkmeshStatusView: View {
                     .foregroundColor(color)
                     .cornerRadius(4)
             } else {
-                Text("—")
+                Text("Unavailable")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -99,17 +99,15 @@ struct DarkmeshStatusView: View {
     @ViewBuilder
     private func probeRow(_ label: String, value: String, ok: Bool?) -> some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(ok.map { $0 ? Color.green : Color.red } ?? Color.secondary)
-                .frame(width: 7, height: 7)
-            Text(label)
-                .font(.caption)
-                .frame(width: 90, alignment: .leading)
-            Text(value)
-                .font(.caption2)
-                .foregroundColor(.secondary)
-            Spacer()
+            Image(systemName: ok.map { $0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill" } ?? "minus.circle")
+                .foregroundStyle(ok.map { $0 ? Color.green : Color.red } ?? Color.secondary)
+                .frame(width: 16).accessibilityHidden(true)
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            Spacer(minLength: 6)
+            Text(value).font(.callout.weight(.medium)).multilineTextAlignment(.trailing)
         }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
@@ -205,5 +203,5 @@ struct DarkmeshStatusView: View {
 #Preview {
     DarkmeshStatusView(monitor: DarkmeshStatusMonitor(pollInterval: 60),
                        protection: ProtectionMonitor(pollInterval: 60))
-        .frame(width: 320)
+        .frame(width: 396)
 }

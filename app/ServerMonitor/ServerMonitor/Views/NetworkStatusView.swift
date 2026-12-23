@@ -18,13 +18,14 @@ struct NetworkStatusWindow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Label("Network Status", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
+                ConsoleTitle("Network Status", symbol: "network")
                 badge(transferEvidenceExpired ? .stale : monitor.posture,
                       blocked: !transferEvidenceExpired && currentGeneration != nil && monitor.snapshot?.assessment?.state == "blocked")
                 Spacer()
                 if let date = monitor.lastUpdated { Text("Updated \(date, style: .relative) ago").font(.caption).foregroundStyle(.secondary) }
                 Button { monitor.refresh() } label: { Image(systemName: "arrow.clockwise") }
-            }.padding(12)
+                    .accessibilityLabel("Refresh network status")
+            }.padding(16).background(.regularMaterial)
             Divider()
             if !monitor.configured { placeholder("Network Status is not configured", "Add ~/.config/server-monitor/network.json from config/network.example.json.") }
             else if let error = monitor.configurationError { placeholder("Configuration unavailable", error) }
@@ -33,7 +34,7 @@ struct NetworkStatusWindow: View {
         .frame(minWidth: 680, minHeight: 520)
         .confirmationDialog("Apply network posture?", isPresented: $confirmingPosture, titleVisibility: .visible) { Button("Apply \(pendingPosture?.label ?? "posture")", role: .destructive) { if let choice = pendingPosture { monitor.setPosture(choice) }; pendingPosture = nil }; Button("Cancel", role: .cancel) { pendingPosture = nil } } message: { Text(pendingPosture?.confirmationText ?? "This runs the configured direct command. It may change network connectivity.") }
     }
-    private var content: some View { ScrollView { VStack(alignment: .leading, spacing: 14) { picker; posture; recoveryHistory; topology; peers; healthProbes; diagnostics; if let result = monitor.actionResult { Text(result).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) } }.padding(14) } }
+    private var content: some View { ScrollView { VStack(alignment: .leading, spacing: 14) { picker; posture; recoveryHistory; topology; peers; healthProbes; diagnostics; if let result = monitor.actionResult { Text(result).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) } }.padding(20) } }
     @ViewBuilder private var picker: some View {
         if !monitor.choices.isEmpty {
             GroupBox("Desired posture") {

@@ -50,12 +50,12 @@ struct LidSleepView: View {
             }
         }
         .padding(.horizontal)
-        .padding(.vertical, 6)
+        .padding(.vertical, 12)
         .onAppear { monitor.refresh() }
     }
 }
 
 #Preview {
     LidSleepView(monitor: LidSleepMonitor())
-        .frame(width: 320)
+        .frame(width: 396)
 }

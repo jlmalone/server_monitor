@@ -8,6 +8,8 @@ class ServiceMonitor: ObservableObject {
     
     @Published var lastUpdate: Date?
     @Published private(set) var isChecking = false
+    private var loadedData: Data?
+    private var loadedURL: URL?
     private var timer: Timer?
     private var lastStatuses: [String: ServiceStatus] = [:]
     
@@ -95,7 +97,9 @@ class ServiceMonitor: ObservableObject {
                     return service
                 }
 
-                if !services.isEmpty {
+                if !services.isEmpty || servicesArray.isEmpty {
+                    loadedData = data
+                    loadedURL = path.standardizedFileURL
                     print("✅ Loaded \(services.count) services from \(path.path)")
                     print("   Log directory: \(logDir)")
                     return
@@ -473,7 +477,7 @@ class ServiceMonitor: ObservableObject {
     }
     
     func startAll() {
-        for service in services where service.status != .running {
+        for service in services where service.enabled != false && service.status != .running {
             startService(service)
         }
     }
@@ -485,7 +489,7 @@ class ServiceMonitor: ObservableObject {
     }
     
     func restartAll() {
-        for service in services {
+        for service in services where service.enabled != false {
             restartService(service)
         }
     }
@@ -494,21 +498,22 @@ class ServiceMonitor: ObservableObject {
         checkAllServices()
     }
     
-    func add(service: Service) {
+    func add(service: Service) throws {
+        try saveServices(services + [service])
         services.append(service)
-        saveServices()
         // Try to start it if enabled
         if service.enabled ?? true {
             startService(service)
         }
     }
     
-    func update(service: Service) {
+    func update(service: Service) throws {
         guard let index = services.firstIndex(where: { $0.id == service.id }) else {
-            print("⚠️ Service not found for update: \(service.identifier)")
-            return
+            throw CocoaError(.fileNoSuchFile)
         }
-        
+        var proposed = services
+        proposed[index] = service
+        try saveServices(proposed)
         let wasRunning = services[index].status == .running
         let wasEnabled = services[index].enabled ?? true
         let nowEnabled = service.enabled ?? true
@@ -526,7 +531,6 @@ class ServiceMonitor: ObservableObject {
         
         // Update the service
         services[index] = service
-        saveServices()
         
         // Restart if it was running or if we're enabling a previously disabled service
         if wasRunning || (!wasEnabled && nowEnabled) {
@@ -536,7 +540,8 @@ class ServiceMonitor: ObservableObject {
         }
     }
     
-    func remove(service: Service) {
+    func remove(service: Service) throws {
+        try saveServices(services.filter { $0.id != service.id })
         // Stop the service
         stopService(service)
         
@@ -553,63 +558,65 @@ class ServiceMonitor: ObservableObject {
         
         // Remove from services list
         services.removeAll { $0.id == service.id }
-        saveServices()
     }
-    
-    private func saveServices() {
-        // Standardize on Application Support for GUI edits
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser
-        let appSupport = homeDir.appendingPathComponent("Library/Application Support/ServerMonitor")
-        let configPath = appSupport.appendingPathComponent("services.json")
-        let tempPath = appSupport.appendingPathComponent("services.json.tmp")
-        
-        do {
-            if !FileManager.default.fileExists(atPath: appSupport.path) {
-                try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+
+    private enum SaveError: LocalizedError {
+        case changed, invalid
+        var errorDescription: String? {
+            switch self {
+            case .changed: return "The configuration changed or a project copy is active. Reopen Server Monitor from Applications to edit its saved services."
+            case .invalid: return "Check for missing or duplicate service identifiers before saving."
             }
-            
-            let servicesData = services.map { service -> [String: Any] in
-                var dict: [String: Any] = [
-                    "name": service.name,
-                    "identifier": service.identifier,
-                    "enabled": service.enabled ?? true,
-                    "keepAlive": service.keepAlive ?? true
-                ]
-                if let port = service.port { dict["port"] = port }
-                if let health = service.healthCheckURL { dict["healthCheck"] = health }
-                if let path = service.path { dict["path"] = path }
-                if let cmd = service.command { dict["command"] = cmd }
-                if let env = service.environmentVariables, !env.isEmpty { dict["environmentVariables"] = env }
-                return dict
-            }
-            
-            let settings: [String: Any] = [
-                "logDir": logDir,
-                "identifierPrefix": identifierPrefix
-            ]
-            
-            let json: [String: Any] = [
-                "version": "2.0.0",
-                "settings": settings,
-                "services": servicesData
-            ]
-            
-            // Atomic write: write to temp file, then rename
-            let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
-            try data.write(to: tempPath)
-            
-            // Remove existing file if present
-            if FileManager.default.fileExists(atPath: configPath.path) {
-                try FileManager.default.removeItem(at: configPath)
-            }
-            
-            try FileManager.default.moveItem(at: tempPath, to: configPath)
-            
-            print("✅ Saved config to \(configPath.path)")
-        } catch {
-            print("❌ Failed to save config: \(error)")
-            // Clean up temp file if it exists
-            try? FileManager.default.removeItem(at: tempPath)
         }
+    }
+
+    private func saveServices(_ proposed: [Service]) throws {
+        let folder = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/ServerMonitor")
+        let url = folder.appendingPathComponent("services.json")
+        let files = FileManager.default
+        if let loadedURL, loadedURL.lastPathComponent == "services.json",
+           loadedURL != url.standardizedFileURL {
+            throw SaveError.changed
+        }
+        if files.fileExists(atPath: url.path) {
+            guard loadedURL == url.standardizedFileURL, try Data(contentsOf: url) == loadedData else {
+                throw SaveError.changed
+            }
+        } else if loadedURL == url.standardizedFileURL {
+            throw SaveError.changed
+        }
+
+        // Keep unknown configuration fields and launchd policy objects intact.
+        var root: [String: Any] = ["version": "2.0.0", "settings": ["logDir": logDir, "identifierPrefix": identifierPrefix]]
+        if let loadedData {
+            guard let object = try JSONSerialization.jsonObject(with: loadedData) as? [String: Any] else {
+                throw SaveError.invalid
+            }
+            root = object
+        }
+        let rows = root["services"] as? [[String: Any]] ?? []
+        guard rows.count == services.count,
+              Set(services.map(\.identifier)).count == services.count,
+              Set(proposed.map(\.identifier)).count == proposed.count else { throw SaveError.invalid }
+        let originals = Dictionary(uniqueKeysWithValues: zip(services.map(\.identifier), rows))
+        root["services"] = proposed.map { service -> [String: Any] in
+            var row = originals[service.identifier] ?? [:]
+            let old = services.first { $0.id == service.id }
+            row["name"] = service.name
+            row["identifier"] = service.identifier
+            if old == nil || old?.enabled != service.enabled { row["enabled"] = service.enabled }
+            if old == nil || old?.keepAlive != service.keepAlive { row["keepAlive"] = service.keepAlive }
+            if old?.port != service.port { row["port"] = service.port }
+            if old?.healthCheckURL != service.healthCheckURL { row["healthCheck"] = service.healthCheckURL }
+            if old?.path != service.path { row["path"] = service.path }
+            if old?.command != service.command { row["command"] = service.command }
+            return row
+        }
+        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        loadedURL = url.standardizedFileURL
+        loadedData = data
     }
 }

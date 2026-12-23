@@ -243,6 +243,7 @@ struct FilePaneView: View {
     var body: some View {
         VStack(spacing: 0) {
             machineBar
+                .background(Color.accentColor.opacity(0.06))
             Divider()
             chickletBar
             Divider()
@@ -266,25 +267,25 @@ struct FilePaneView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: (pane.machine?.isLocal ?? false) ? "laptopcomputer" : "server.rack")
-                    Text(pane.machine?.label ?? "—").fontWeight(.semibold)
+                    Text(pane.machine?.label ?? "Select machine").font(.headline).lineLimit(1).truncationMode(.middle)
                     Image(systemName: "chevron.down").font(.caption2)
                 }
             }
-            .menuStyle(.borderlessButton).fixedSize()
+            .menuStyle(.borderlessButton)
             .accessibilityLabel("Machine for this pane: \(pane.machine?.label ?? "none"). Click to switch.")
             Spacer()
             Button { pane.reload() } label: { Image(systemName: "arrow.clockwise") }
                 .buttonStyle(.borderless).help("Reload this directory")
                 .accessibilityLabel("Reload")
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.horizontal, 14).padding(.vertical, 12)
     }
 
     private var chickletBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 if chicklets.items.isEmpty {
-                    Text("no shortcuts yet — right-click a folder to pin it")
+                    Text("Right-click a folder to pin it here.")
                         .font(.caption2).foregroundColor(.secondary)
                 }
                 ForEach(chicklets.items) { c in

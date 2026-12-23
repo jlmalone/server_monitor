@@ -1380,15 +1380,8 @@ struct StorageStatusWindow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Infrastructure", systemImage: "desktopcomputer").font(.title2)
+                ConsoleTitle("Infrastructure", symbol: "desktopcomputer")
                 Spacer()
-                Button("Overview") { section = .overview }
-                Button("Drives") { section = .drives }
-                Button("Search Sietch") { section = .catalog }
-                Button("Incidents") {
-                    incidentMonitor.refreshMaintenanceStatus()
-                    section = .incidents
-                }
                 Button("Diagnostics") { diagnosticReport = makeDiagnosticReport() }
                 Button("Refresh") {
                     monitor.refresh(includeCatalogs: true)
@@ -1396,6 +1389,19 @@ struct StorageStatusWindow: View {
                 }.disabled(monitor.busy)
                 if monitor.busy { Button("Stop") { monitor.stop() } }
             }
+            Picker("Infrastructure section", selection: Binding(
+                get: { section },
+                set: { value in
+                    if value == .incidents { incidentMonitor.refreshMaintenanceStatus() }
+                    section = value
+                }
+            )) {
+                Text("Overview").tag(SectionName.overview)
+                Text("Drives").tag(SectionName.drives)
+                Text("Search Sietch").tag(SectionName.catalog)
+                Text("Incidents").tag(SectionName.incidents)
+            }.pickerStyle(.segmented).labelsHidden()
+            Divider()
             switch section {
             case .overview: overview
             case .drives: drives

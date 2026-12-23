@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var monitor: ServiceMonitor
     @ObservedObject var backgroundService: BackgroundServiceManager
+    @State private var deletionError: String?
     @State private var showingWizard = false
     @State private var editingService: Service?
     @State private var serviceToDelete: Service?
@@ -13,8 +14,7 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             // Header
             HStack {
-                Text("Manage Services")
-                    .font(.headline)
+                ConsoleTitle("Manage Services", symbol: "server.rack")
                 Spacer()
                 Text("\(monitor.services.count) services")
                     .font(.caption)
@@ -46,7 +46,7 @@ struct SettingsView: View {
                 Button(action: { backgroundService.refresh() }) {
                     Image(systemName: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.plain).accessibilityLabel("Refresh agent status")
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
@@ -94,6 +94,7 @@ struct SettingsView: View {
                 Button(action: { showingWizard = true }) {
                     Label("Add Service", systemImage: "plus")
                 }
+                .buttonStyle(.borderedProminent)
                 Spacer()
                 Button(action: { monitor.refreshServiceStatuses() }) {
                     Label("Refresh Service Status", systemImage: "arrow.clockwise")
@@ -102,7 +103,10 @@ struct SettingsView: View {
             }
             .padding()
         }
-        .frame(width: 550, height: 450)
+        .frame(minWidth: 580, minHeight: 460)
+        .alert("Couldn’t delete service", isPresented: Binding(
+            get: { deletionError != nil }, set: { if !$0 { deletionError = nil } }
+        )) { Button("OK") { deletionError = nil } } message: { Text(deletionError ?? "") }
         .sheet(isPresented: $showingWizard) {
             ServiceWizardView(monitor: monitor)
         }
@@ -112,7 +116,8 @@ struct SettingsView: View {
         .alert("Delete Service?", isPresented: $showDeleteConfirmation, presenting: serviceToDelete) { service in
             Button("Cancel", role: .cancel) { }
             Button("Delete", role: .destructive) {
-                monitor.remove(service: service)
+                do { try monitor.remove(service: service) }
+                catch { deletionError = error.localizedDescription }
             }
         } message: { service in
             Text("Are you sure you want to delete \"\(service.name)\"? This will stop the service and remove its configuration.")
@@ -130,9 +135,10 @@ struct ServiceRow: View {
     var body: some View {
         HStack(spacing: 12) {
             // Status indicator
-            Circle()
-                .fill(service.status.color)
-                .frame(width: 10, height: 10)
+            VStack(spacing: 4) {
+                Image(systemName: service.status.icon).foregroundStyle(service.status.color)
+                Text(service.status.rawValue.capitalized).font(.caption)
+            }.frame(width: 64)
             
             // Service info
             VStack(alignment: .leading, spacing: 2) {
@@ -180,16 +186,16 @@ struct ServiceRow: View {
                 Image(systemName: "pencil")
             }
             .buttonStyle(.plain)
-            .help("Edit service")
+            .accessibilityLabel("Edit \(service.name)").help("Edit service")
             
             Button(action: onDelete) {
                 Image(systemName: "trash")
                     .foregroundColor(.red)
             }
             .buttonStyle(.plain)
-            .help("Delete service")
+            .accessibilityLabel("Delete \(service.name)").help("Delete service")
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 10)
     }
 }
 

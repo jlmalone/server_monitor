@@ -86,8 +86,8 @@ struct VersionsView: View {
 
     private func identityRow(_ label: String, _ identity: ReleaseIdentityComparison) -> some View {
         let artifact = identity.artifactSizeDiffers ? "artifact size differs" : "artifact \(identity.artifact.rawValue)"
-        row(label, "source \(identity.source.rawValue) · \(artifact)",
-            failed: identity.source == .differs || identity.artifact == .differs)
+        return row(label, "source \(identity.source.rawValue) · \(artifact)",
+                   failed: identity.source == .differs || identity.artifact == .differs)
     }
 
     /// Always-visible line naming the app and its version/build.

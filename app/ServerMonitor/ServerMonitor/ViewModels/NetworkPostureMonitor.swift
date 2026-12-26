@@ -99,7 +99,20 @@ final class NetworkPostureMonitor: ObservableObject {
                 if run.succeeded, let fresh = NetworkPostureContract.snapshot(from: run.data, kind: "darkmesh-posture") { decoded = fresh; stale = nil } else { stale = run.failureSummary() ?? "status contract unavailable" }
             }
             if let decoded, stale == nil {
-                if let timestamp = decoded.generatedAt, let age = SnapshotFreshness.age(of: timestamp, rejectFuture: true) {
+                let reportedAge: Double?
+                if let timestamp = decoded.generatedAt {
+                    reportedAge = SnapshotFreshness.age(of: timestamp, rejectFuture: true)
+                } else if statusPath == nil, decoded.schema == 2,
+                          decoded.observed?.available == true, decoded.observed?.fresh == true,
+                          let age = decoded.observed?.ageSeconds, age.isFinite, age >= 0 {
+                    // Older CLI versions report observation age without an envelope timestamp.
+                    reportedAge = age
+                } else {
+                    reportedAge = nil
+                }
+                if decoded.observed?.fresh == false {
+                    stale = "network observations are stale"
+                } else if let age = reportedAge {
                     if age > max(10, config.maxStatusAgeSeconds ?? 90) { stale = "status stale (\(Int(age))s old)" }
                 } else {
                     stale = "posture timestamp missing or invalid"

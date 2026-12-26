@@ -134,7 +134,7 @@ struct NetworkStatusWindow: View {
             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 7) {
                 row("Desired", monitor.snapshot?.desired ?? "unavailable")
                 row("Applied", monitor.snapshot?.enforced ?? "unavailable")
-                row("Observed", observed?.compact(currentPolicyGeneration: currentGeneration) ?? "unavailable")
+                row("Observed", monitor.staleReason == nil ? observed?.compact(currentPolicyGeneration: currentGeneration) ?? "unavailable" : "current state unavailable")
                 if let stale = monitor.staleReason {
                     row("Assessment", stale)
                 } else if transferEvidenceExpired {
@@ -211,7 +211,9 @@ private struct TopologyGraph: View {
     var body: some View { Canvas { context, size in
         let routes=snapshot?.routes ?? []; let peers=snapshot?.peers ?? []
         let physicalRoute=routes.first { $0.destination == "physicalDefault" }; let internetRoute=routes.first { $0.destination == "internetEgress" }; let tailRoute=routes.first { $0.destination == "tailscaleSelf" }
-        let physical=physicalRoute?.available == true; let internetRouteAvailable=internetRoute?.available == true; let vpn=snapshot?.observed?.vpn == true; let tail=snapshot?.localTailscale?.selfOnline == true && tailRoute?.available == true
+        let physical=physicalRoute?.available == true; let internetRouteAvailable=internetRoute?.available == true; let vpn=snapshot?.observed?.vpn == true
+        let tailscale = snapshot?.localTailscale
+        let tail = tailscale?.backend == "Running" && tailscale?.selfOnline == true && tailRoute?.available == true
         let pPhysical=CGPoint(x:45,y:size.height/2); let pVPN=CGPoint(x:160,y:28); let pInternet=CGPoint(x:275,y:28); let pTail=CGPoint(x:160,y:size.height-28)
         func edge(_ a:CGPoint,_ b:CGPoint,_ ok:Bool) { var path=Path(); path.move(to:a); path.addLine(to:b); context.stroke(path,with:.color(ok ? .green : .gray),lineWidth:2) }
         if vpn { edge(pPhysical,pVPN,physical); edge(pVPN,pInternet,internetRouteAvailable) } else { edge(pPhysical,pInternet,physical && internetRouteAvailable); edge(pPhysical,pVPN,false) }

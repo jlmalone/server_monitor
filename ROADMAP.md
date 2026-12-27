@@ -200,3 +200,10 @@ panel is inert.
   **untracked local notes/config**, not in this repo.
 - Binaries are distributed via **GitHub Releases**, never committed to the tree.
 - Branch: `master`.
+
+## Local ideas inbox (DAR-29)
+
+The shared supervisor collects completed local Codex suggestions on a 15-minute
+schedule. The [inbox specification](docs/IDEAS.md) covers search, grouping,
+triage, ranked briefs and resource limits. Additional providers require a reliable
+completed-response source. Automatic task creation and paid synthesis are out of scope.

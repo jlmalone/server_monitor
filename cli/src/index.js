@@ -118,4 +118,13 @@ program
   .description('Summarize local infrastructure observations as JSON without running probes')
   .action(doctorCommand);
 
+program.command("ideas [action] [query]")
+  .description("Local ideas: enable, disable, collect, list, search, open, brief, save, dismiss, restore")
+  .option("--all", "Include dismissed suggestions")
+  .option("--json", "Print structured results")
+  .action(async (...args) => {
+    try { await (await import("./commands/ideas.js")).ideasCommand(...args); }
+    catch (error) { program.error("Ideas: " + error.message); }
+  });
+
 await program.parseAsync();

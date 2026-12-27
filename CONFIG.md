@@ -547,3 +547,12 @@ Catalogs should remain unchanged while paging; restart a search after an index
 refresh. Result dates are historical observations, never current file-presence
 proof. Only indexed sources are searchable; this view makes no completeness claim
 about files that have never been cataloged.
+
+## Local ideas schedule
+
+`sm ideas enable` adds only the `agent-ideas` job to the existing infrastructure
+configuration. The CLI resolves the local Node and collector paths at installation.
+The job uses local-process-group completion, a 900-second interval, run-at-start,
+a five-second CPU limit and a 20-second timeout. `sm ideas disable` removes that
+entry. Both operations preserve unrelated services and use atomic file replacement.
+See the [inbox specification](docs/IDEAS.md) for source compatibility and retention.

@@ -9,6 +9,8 @@ A lightweight macOS dev server manager using native `launchd` for reliable, pers
 
 ## ✨ Features
 
+- **[Local ideas inbox](docs/IDEAS.md)** — Run `sm ideas enable` to collect proactive suggestions every 15 minutes, then `sm ideas open` to search them. Requires Node 24+.
+
 - **🔧 CLI Tool (`sm`)** - Manage services from the terminal
 - **📱 Menu Bar App** - Quick status view and controls from your menu bar
 - **🔄 Auto-restart** - launchd automatically restarts crashed services

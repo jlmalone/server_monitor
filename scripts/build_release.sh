@@ -88,12 +88,23 @@ AGENT_PLIST="$APP/Contents/Library/LaunchAgents/vision.salient.InfrastructureAge
 plutil -lint "$APP/Contents/Info.plist" "$AGENT_PLIST"
 
 for executable in "$APP/Contents/MacOS/ServerMonitor" "$AGENT"; do
+  # Remove linker debug maps from the staged copy before signing either slice.
+  xcrun strip -S "$executable"
   architectures=" $(lipo -archs "$executable") "
   if [[ "$architectures" != *" arm64 "* || "$architectures" != *" x86_64 "* ]]; then
     echo "ERROR: release executable is missing a required architecture: $executable" >&2
     exit 1
   fi
 done
+
+# Inspect binary strings as well as resources. Never print a matching path.
+if LC_ALL=C /usr/bin/grep -raE '/Users/[^/[:space:][:cntrl:]]+/' "$APP" >/dev/null; then
+  echo "ERROR: staged app contains a local home directory path" >&2
+  exit 1
+elif [[ $? -ne 1 ]]; then
+  echo "ERROR: could not inspect staged app for local paths" >&2
+  exit 1
+fi
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"

@@ -31,6 +31,10 @@ The pipeline:
 5. Creates and signs `dist/ServerMonitor-<version>.dmg`.
 6. Submits the DMG to Apple, staples the ticket, and performs Gatekeeper validation.
 
+Before signing, the pipeline strips debug maps from the staged app and helper,
+then checks the bundle for local home directory paths. A match or a failed
+scan stops packaging. Keep the original build and its debug symbols private.
+
 Run without `--notarize` for a local Developer ID-signed QA artifact. It is not a
 publishable release until notarization succeeds.
 

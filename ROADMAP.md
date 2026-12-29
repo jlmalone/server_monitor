@@ -1,5 +1,12 @@
 # Roadmap
 
+## Darkmesh Suite release priorities
+
+Component versions advance independently. Suite promotion requires a pinned bundle, upgrade and recovery evidence, and installed receipts (DAR-30–DAR-33).
+
+- **Preview.** Qualify clean install and upgrade of the app and supervisor. Preserve service configuration and job ownership, surface stale or incompatible status and unverified transfer outcomes, and verify rollback preserves operator data (DAR-8, DAR-16, DAR-31, DAR-32).
+- **After preview.** Use bounded fleet diagnostics and installed-version receipts to show which status observations are current (DAR-22, DAR-33).
+
 Server Monitor's core is the `sm` CLI + the **Services** panel (launchd-managed
 dev servers). Several **optional** menu-bar panels extend it; each reads its
 machine-specific settings from untracked local config (see [CONFIG.md](./CONFIG.md))

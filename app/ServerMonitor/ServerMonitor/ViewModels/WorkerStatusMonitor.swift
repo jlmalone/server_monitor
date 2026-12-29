@@ -217,9 +217,7 @@ struct TransferRow: Identifiable {
     let machine: String
     let title: String
     let status: String
-    /// Human label for the second line when there is no live rate: "starting…"
-    /// while a running entry has no byte total yet (mid-preflight or just re-attempted),
-    /// otherwise the raw status. Keeps a live-but-pre-byte transfer from reading as frozen.
+    /// Compact status for the menu. The Queue view retains the original failure detail.
     let statusText: String
     let pctText: String?
     let rateText: String?
@@ -465,19 +463,33 @@ final class TransfersMonitor: ObservableObject {
         return result.succeeded ? result.data : nil
     }
 
+    private nonisolated static func queueStatus(_ item: TransfersQueueItem) -> String {
+        if item.status == "running" {
+            if item.bytesTotal <= 0 { return "starting…" }
+            if item.bytesTransferred > item.bytesTotal { return "size estimate exceeded" }
+        }
+        guard item.status == "failed" else { return item.status }
+        let detail = item.error?.lowercased() ?? ""
+        if detail.contains("source changed during transfer") { return "Source changed during transfer" }
+        if detail.contains("source has writable opens") { return "Source open for writing" }
+        if detail.contains("cannot safely classify remote files") { return "Destination check failed" }
+        if detail.contains("max retries exhausted") { return "Retries exhausted" }
+        return detail.isEmpty ? "Failed · no details reported" : "Failed · see Queue"
+    }
+
     private nonisolated static func toRow(_ i: TransfersQueueItem, source: TransfersSource) -> TransferRow {
         let machine = source.label
         let title = (i.source as NSString).lastPathComponent
-        let pct: Int? = i.bytesTotal > 0
+        // A failed attempt can copy more than its original estimate. Bytes are
+        // progress only while running, never evidence of verified delivery.
+        let pct: Int? = i.status == "running" && i.bytesTotal > 0 &&
+            i.bytesTransferred >= 0 && i.bytesTransferred <= i.bytesTotal
             ? Int((Double(i.bytesTransferred) / Double(i.bytesTotal) * 100).rounded()) : nil
         let isRunning = i.status == "running" && i.rateBytesPerSec > 0
         let rateText: String? = isRunning ? formatRate(i.rateBytesPerSec) : nil
-        let etaText: String? = (isRunning && i.bytesTotal > i.bytesTransferred)
+        let etaText: String? = (isRunning && pct != nil && i.bytesTotal > i.bytesTransferred)
             ? "ETA " + formatDuration(Int((i.bytesTotal - i.bytesTransferred) / i.rateBytesPerSec)) : nil
-        // A running entry with no byte total yet is mid-preflight (hashing/SSH checks)
-        // or has just re-attempted after a hiccup: alive, not stuck. Say "starting…"
-        // rather than a bare "running" that reads as frozen when no rate is showing.
-        let statusText = (i.status == "running" && i.bytesTotal == 0) ? "starting…" : i.status
+        let statusText = queueStatus(i)
         let safeID = i.id.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) != nil
         let retryCommand: [String]?
         if i.status == "failed", safeID,

@@ -204,8 +204,11 @@ struct TransfersView: View {
                 if let eta = row.etaText {
                     Text(eta).font(.caption2).foregroundColor(.secondary)
                 }
-                if row.rateText == nil {
-                    Text(row.statusText).font(.caption2).foregroundColor(.secondary)
+                if row.rateText == nil || row.pctText == nil {
+                    Text(row.statusText)
+                        .font(.caption2)
+                        .foregroundColor(row.status == "failed" ? .orange : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
             }
